@@ -60,6 +60,13 @@ export interface NormalizedMessage {
   is_noise: boolean;
   /** True when subject/sender matched a signature-request pattern. */
   is_signature_request: boolean;
+  /**
+   * hendryman fork patch (2026-05-25): mailbox role bucket derived from the
+   * URL path's last segment. Used to route Drafts into the digest's
+   * "Unsent drafts" section and to keep the digest scoped to actionable
+   * mail (no Spam/Junk/All-Mail noise in the triage bucket).
+   */
+  mailbox_kind: 'inbox' | 'outbox' | 'drafts' | 'sent' | 'other';
 }
 
 export interface EmailAddress {
@@ -85,6 +92,21 @@ export interface State {
    * PRAGMA queries every cycle. Empty {} means "not yet discovered".
    */
   envelope_columns: Record<string, string[]>;
+  /**
+   * hendryman fork patch (2026-05-25): persistent date floor in Unix epoch
+   * seconds. When set, the collector skips messages with
+   * `date_received < date_floor_unix`, even in normal (cursor-based) mode.
+   *
+   * Why: Apple Mail's Envelope Index rowids are NOT chronologically
+   * ordered (rebuilt on macOS 15.4.1 in IMAP-fetch order). A rowid-only
+   * cursor will eventually scan back through arbitrarily-old mail. The
+   * date floor caps the window without changing the cursor mechanics.
+   *
+   * To EXTEND the window later (pull older mail), either:
+   *   - Lower this value AND reset last_rowid to a smaller number, or
+   *   - Run a one-shot with --backfill <days> (ignores last_rowid).
+   */
+  date_floor_unix?: number | null;
 }
 
 export interface HeartbeatEntry {

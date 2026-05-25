@@ -66,6 +66,12 @@ function migrateState(raw: unknown): State {
       typeof r.envelope_columns === 'object' && r.envelope_columns !== null
         ? (r.envelope_columns as Record<string, string[]>)
         : {},
+    // hendryman fork patch (2026-05-25): preserve date_floor_unix across
+    // reads. Treats absent/null/non-number as null (no floor).
+    date_floor_unix:
+      typeof r.date_floor_unix === 'number' && Number.isFinite(r.date_floor_unix)
+        ? r.date_floor_unix
+        : null,
   };
 }
 

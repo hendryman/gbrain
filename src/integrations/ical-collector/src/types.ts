@@ -62,8 +62,30 @@ export interface HeartbeatEntry {
 }
 
 export interface CollectorOpts {
-  /** Re-root all writes under this dir (--sandbox). */
+  /**
+   * Collector state dir — stores state.json + heartbeat.jsonl. Always
+   * lives under ~/.gbrain/integrations/ical-to-brain/ (gbrain state
+   * plane), regardless of where the calendar daily files land.
+   */
   rootDir: string;
+  /**
+   * hendryman fork patch (2026-05-25): output base dir for daily calendar
+   * files + .raw/ archive + INDEX.md. Matches upstream calendar-to-brain
+   * shape (recipes/calendar-to-brain.md:64-67).
+   *
+   * Default: ~/brain/daily/calendar (the canonical brain repo location
+   * indexed by `gbrain sync`).
+   *
+   * Override precedence:
+   *   1. --output-dir <path> flag → use literally
+   *   2. --sandbox <dir> → <sandbox>/brain/daily/calendar (dev/test)
+   *   3. default → ~/brain/daily/calendar
+   *
+   * The pre-v2026-05-25 default was the same path but ROOTED UNDER
+   * rootDir (~/.gbrain/integrations/...) which was outside the brain
+   * repo. That deviation is the bug this field fixes.
+   */
+  outputDir: string;
   /** Path to the built ical-helper binary. */
   helperPath: string;
   /** Window start as ISO8601 (UTC) OR null for now()-windowDaysBefore. */

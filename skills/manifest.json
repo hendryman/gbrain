@@ -165,6 +165,11 @@
       "description": "Editorial workflow for lifting a proven skill from a host repo back into gbrain. Pairs with `gbrain skillpack harvest` CLI. Drives the genericization checklist that scrubs fork-specific names + real entities before files land in gbrain core."
     },
     {
+      "name": "apple-mail-enrich",
+      "path": "apple-mail-enrich/SKILL.md",
+      "description": "Consume the apple-mail-collector daily digest and enrich brain pages. ALWAYS surfaces the 'Unsent drafts' reminder section so the user doesn't forget important mail they composed but never sent."
+    },
+    {
       "name": "smoke-test",
       "path": "smoke-test/SKILL.md",
       "description": "Post-restart smoke tests + auto-fix for gbrain and OpenClaw environments"

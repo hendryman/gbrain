@@ -152,6 +152,32 @@ export function fetchMessages(
       ? `AND m.date_received >= @since_unix`
       : '';
 
+  // hendryman fork patch (2026-05-25): mailbox-URL scope filter.
+  //
+  // Restricts the SQL fetch to mailboxes Apple users actually triage:
+  // Inbox, Outbox, Drafts. Drops Spam/Junk/All-Mail/Archive/Sent/Tasks/
+  // Notes/etc. The collector currently scans EVERY mailbox in the
+  // Envelope Index; the digest's "Messages to triage" section then
+  // showed items from `[Gmail]/Spam`, `[Junk Email]`, `[Gmail]/All Mail]`
+  // — pure noise.
+  //
+  // URL-shape examples (from probe of user's actual index):
+  //   ews://UUID/Inbox  ews://UUID/Drafts  ews://UUID/Outbox
+  //   ews://UUID/Sent%20Items  (Exchange — EXCLUDED from triage; future
+  //                              sent-mail dedup feature will scope to it)
+  //   imap://UUID/[Gmail]/Inbox  (Gmail-via-IMAP path shape)
+  //
+  // The `mailboxes` table has no role/flags column on macOS 15.4.1
+  // (verified via `.schema mailboxes`), so URL-pattern match is the
+  // only available discriminator.
+  const mailboxFilter = `
+    AND (
+      LOWER(mb.url) LIKE '%/inbox'
+      OR LOWER(mb.url) LIKE '%/drafts'
+      OR LOWER(mb.url) LIKE '%/outbox'
+    )
+  `;
+
   const sql = `
     SELECT
       m.ROWID                          AS rowid,
@@ -178,6 +204,7 @@ export function fetchMessages(
     LEFT JOIN addresses a ON a.ROWID  = m.sender
     WHERE m.ROWID > @since_rowid
       AND m.deleted = 0
+      ${mailboxFilter}
       ${dateFilter}
     ORDER BY m.ROWID ASC
     LIMIT @limit
@@ -286,7 +313,76 @@ export function normalizeMessage(
     // is_noise / is_signature_request are populated later by noise-filter.ts.
     is_noise: false,
     is_signature_request: false,
+    // hendryman fork patch (2026-05-25): mailbox_kind from URL pattern.
+    mailbox_kind: classifyMailbox(raw.mailbox_url),
   };
+}
+
+/**
+ * hendryman fork patch (2026-05-25): derive a mailbox-role bucket from
+ * the Apple Mail URL. Apple's mailboxes table has no role/flags column,
+ * so the URL is the only discriminator.
+ *
+ * Used downstream to route Drafts into the digest's "Unsent drafts"
+ * section and to keep the triage flow scoped to actionable mail.
+ */
+export function classifyMailbox(url: string): 'inbox' | 'outbox' | 'drafts' | 'sent' | 'other' {
+  const lower = url.toLowerCase();
+  if (lower.endsWith('/inbox')) return 'inbox';
+  if (lower.endsWith('/drafts')) return 'drafts';
+  if (lower.endsWith('/outbox')) return 'outbox';
+  if (lower.endsWith('/sent') || /\/sent%20items$/.test(lower) || /\/sent%20mail$/.test(lower)) {
+    return 'sent';
+  }
+  return 'other';
+}
+
+/**
+ * hendryman fork patch (2026-05-25): snapshot all currently-open drafts
+ * (across every account) regardless of the last_rowid cursor. Drafts
+ * are an INVENTORY signal, not an event stream — each LaunchAgent run
+ * should re-read the full set so the daily digest can remind the user
+ * about stale drafts created weeks ago.
+ *
+ * Excludes deleted rows and drafts within the past hour (those are
+ * actively being composed; surfacing them as "forgotten" is too noisy).
+ */
+export function fetchAllOpenDrafts(conn: EnvelopeConn): RawMessageRow[] {
+  const docIdSelect = conn.columns.has_document_id ? `m.document_id` : `NULL AS document_id`;
+  const oneHourAgo = Math.floor(Date.now() / 1000) - 3600;
+
+  const sql = `
+    SELECT
+      m.ROWID                          AS rowid,
+      CAST(m.message_id AS TEXT)       AS message_id,
+      m.sender                         AS sender,
+      m.subject                   AS subject_id,
+      m.summary                   AS summary_id,
+      m.date_received             AS date_received,
+      m.date_sent                 AS date_sent,
+      mb.url                      AS mailbox_url,
+      m.flags                     AS flags,
+      m.read                      AS read,
+      m.flagged                   AS flagged,
+      m.size                      AS size,
+      s.subject                   AS subject_text,
+      su.summary                  AS summary_text,
+      a.address                   AS from_address,
+      a.comment                   AS from_comment,
+      ${docIdSelect}
+    FROM messages m
+    JOIN mailboxes mb     ON mb.ROWID = m.mailbox
+    LEFT JOIN subjects s  ON s.ROWID  = m.subject
+    LEFT JOIN summaries su ON su.ROWID = m.summary
+    LEFT JOIN addresses a ON a.ROWID  = m.sender
+    WHERE m.deleted = 0
+      AND LOWER(mb.url) LIKE '%/drafts'
+      AND m.date_received < @one_hour_ago
+    ORDER BY m.date_received DESC
+  `;
+
+  const stmt = conn.db.prepare<{ one_hour_ago: number }, RawMessageRow>(sql);
+  return stmt.all({ one_hour_ago: oneHourAgo });
 }
 
 function unixToIso(unixSeconds: number | null): string {

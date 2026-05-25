@@ -24,6 +24,7 @@ import { Command } from 'commander';
 
 import {
   closeEnvelope,
+  fetchAllOpenDrafts,
   fetchMessages,
   fetchRecipients,
   normalizeMessage,
@@ -181,16 +182,53 @@ async function runCollect(opts: CollectorOpts): Promise<number> {
     const byDate = groupByDate(fresh);
     log(opts, `writing ${byDate.size} day-bucket${byDate.size === 1 ? '' : 's'}`);
 
+    // hendryman fork patch (2026-05-25): snapshot all open drafts
+    // (regardless of cursor). Drafts are an inventory signal — the
+    // collector reads the full current set on every run so the daily
+    // digest can remind the user about stale drafts created weeks ago.
+    // Drafts snapshot failure is non-fatal; we still emit the regular
+    // digest and just skip the drafts section.
+    let openDrafts: NormalizedMessage[] = [];
+    try {
+      const draftRaws = fetchAllOpenDrafts(conn);
+      if (draftRaws.length > 0) {
+        const draftRecips = fetchRecipients(conn, draftRaws.map((r) => r.rowid));
+        openDrafts = draftRaws.map((r) => normalizeMessage(r, draftRecips.get(r.rowid)));
+      }
+      log(opts, `drafts snapshot: ${openDrafts.length} open draft${openDrafts.length === 1 ? '' : 's'}`);
+    } catch (e) {
+      console.error(
+        `apple-mail-collector: drafts snapshot failed (non-fatal): ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+    const todayUtc = new Date().toISOString().slice(0, 10);
+
     if (!opts.dryRun) {
       for (const [date, messagesForDate] of byDate.entries()) {
         try {
           mergeAndWriteDailyJson(opts.rootDir, date, messagesForDate);
-          regenerateDailyDigest(opts.rootDir, date);
+          // Only today's digest gets the drafts inventory; historical
+          // days are stable, no reason to surface today's drafts there.
+          const draftsForThisDay = date === todayUtc ? openDrafts : [];
+          regenerateDailyDigest(opts.rootDir, date, draftsForThisDay);
           emitted += messagesForDate.length;
         } catch (e) {
           errors++;
           console.error(
             `apple-mail-collector: failed to write date=${date}: ${e instanceof Error ? e.message : String(e)}`,
+          );
+        }
+      }
+      // If today had no new mail but there are open drafts, still
+      // write today's digest with just the drafts inventory so the
+      // agent can surface the reminder.
+      if (!byDate.has(todayUtc) && openDrafts.length > 0) {
+        try {
+          regenerateDailyDigest(opts.rootDir, todayUtc, openDrafts);
+        } catch (e) {
+          errors++;
+          console.error(
+            `apple-mail-collector: failed to write drafts-only digest for today: ${e instanceof Error ? e.message : String(e)}`,
           );
         }
       }
@@ -243,10 +281,21 @@ function resolveSinceCursor(
 ): { sinceRowid: number; sinceUnixSeconds: number | null } {
   if (opts.backfillDays !== null) {
     // Backfill: ignore last_rowid, instead window by date_received.
+    // The persistent date_floor_unix is also ignored — --backfill is the
+    // explicit "go deeper than the floor" escape hatch.
     const sinceUnix = Math.floor(Date.now() / 1000) - opts.backfillDays * 24 * 60 * 60;
     return { sinceRowid: 0, sinceUnixSeconds: sinceUnix };
   }
-  return { sinceRowid: state.last_rowid, sinceUnixSeconds: null };
+  // hendryman fork patch (2026-05-25): honor state.date_floor_unix in
+  // normal cursor mode. Apple Mail's rowid ordering is NOT chronological
+  // (rebuilt by macOS 15.4.1 in IMAP-fetch order), so a pure rowid cursor
+  // would eventually surface 2007-era mail. The persistent floor caps
+  // the window without changing cursor mechanics.
+  const dateFloor =
+    state.date_floor_unix !== null && state.date_floor_unix !== undefined
+      ? state.date_floor_unix
+      : null;
+  return { sinceRowid: state.last_rowid, sinceUnixSeconds: dateFloor };
 }
 
 function groupByDate(messages: NormalizedMessage[]): Map<string, NormalizedMessage[]> {
@@ -293,11 +342,28 @@ function mergeAndWriteDailyJson(rootDir: string, date: string, fresh: Normalized
   writeFileSync(path, JSON.stringify(merged, null, 2) + '\n', 'utf-8');
 }
 
-function regenerateDailyDigest(rootDir: string, date: string): void {
+/**
+ * hendryman fork patch (2026-05-25): added `drafts` parameter so the
+ * digest renderer can include an "Unsent drafts" section. Drafts are an
+ * INVENTORY signal (passed in fresh on each run), not events stored in
+ * the per-day messages.json. So they live OUTSIDE the json round-trip.
+ *
+ * When called with no `drafts` arg (back-compat for historical-day
+ * regeneration), the renderer omits the drafts section entirely.
+ */
+function regenerateDailyDigest(
+  rootDir: string,
+  date: string,
+  drafts: NormalizedMessage[] = [],
+): void {
   const jsonPath = join(rootDir, 'data', 'messages', `${date}.json`);
-  if (!existsSync(jsonPath)) return;
-  const messages = JSON.parse(readFileSync(jsonPath, 'utf-8')) as NormalizedMessage[];
-  const md = renderDigest(date, messages);
+  let messages: NormalizedMessage[] = [];
+  if (existsSync(jsonPath)) {
+    messages = JSON.parse(readFileSync(jsonPath, 'utf-8')) as NormalizedMessage[];
+  }
+  // Nothing to render: no new messages AND no drafts.
+  if (messages.length === 0 && drafts.length === 0) return;
+  const md = renderDigest(date, messages, drafts);
   const digestPath = join(rootDir, 'digests', `${date}.md`);
   ensureDir(join(rootDir, 'digests'));
   writeFileSync(digestPath, md, 'utf-8');

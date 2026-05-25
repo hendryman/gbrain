@@ -12,7 +12,7 @@
  *   2   unrecoverable (TCC denied, helper missing, schema mismatch)
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, appendFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -35,6 +35,10 @@ async function main(argv: string[]): Promise<number> {
     .option('--probe', 'run the helper --probe and exit 0 on access granted', false)
     .option('--helper-path <path>', 'path to the ical-helper binary (default: bundled location)')
     .option('--sandbox <dir>', 're-root all writes under <dir> (dev/test)')
+    .option(
+      '--output-dir <path>',
+      'base dir for daily MD + .raw + INDEX (default: ~/brain/daily/calendar — canonical brain repo path per recipes/calendar-to-brain.md)',
+    )
     .option('--dry-run', 'log what would be written; do not touch disk', false)
     .option('--from <iso>', 'window start ISO8601 (default: now - 7d)')
     .option('--to <iso>', 'window end ISO8601 (default: now + 30d)')
@@ -54,6 +58,7 @@ async function main(argv: string[]): Promise<number> {
     probe?: boolean;
     helperPath?: string;
     sandbox?: string;
+    outputDir?: string;
     dryRun?: boolean;
     from?: string;
     to?: string;
@@ -85,6 +90,11 @@ async function main(argv: string[]): Promise<number> {
 
   const opts: CollectorOpts = {
     rootDir: resolveRootDir(flags.sandbox),
+    // hendryman fork patch (2026-05-25): output dir resolved separately
+    // from rootDir. State (state.json, heartbeat.jsonl) stays under
+    // rootDir = ~/.gbrain/integrations/...; daily calendar files go to
+    // outputDir = ~/brain/daily/calendar (canonical brain repo path).
+    outputDir: resolveOutputDir(flags.outputDir, flags.sandbox),
     helperPath,
     fromIso,
     toIso,
@@ -174,10 +184,14 @@ async function runCollect(opts: CollectorOpts, selfEmails: string[]): Promise<nu
 
   let emitted = 0;
   let errors = 0;
+  const runIso = new Date().toISOString();
   if (!opts.dryRun) {
+    // hendryman fork patch (2026-05-25): writes go to opts.outputDir
+    // (canonical ~/brain/daily/calendar) instead of rootDir.
+    ensureDir(opts.outputDir);
     for (const [date, dayEvents] of byDate.entries()) {
       try {
-        writeDailyDigest(opts.rootDir, date, dayEvents, selfEmails);
+        writeDailyDigest(opts.outputDir, date, dayEvents, selfEmails);
         emitted += dayEvents.length;
       } catch (e) {
         errors += 1;
@@ -185,6 +199,24 @@ async function runCollect(opts: CollectorOpts, selfEmails: string[]): Promise<nu
           `ical-collector: failed to write ${date}: ${e instanceof Error ? e.message : String(e)}`,
         );
       }
+    }
+    // hendryman fork patch (2026-05-25): raw provenance archive +
+    // INDEX.md — both are upstream calendar-to-brain artifacts (recipe
+    // lines 65-66). Best-effort: failures here log + degrade gracefully
+    // without affecting the daily-file emit count.
+    try {
+      writeRawArchive(opts.outputDir, events, runIso);
+    } catch (e) {
+      console.error(
+        `ical-collector: failed to write .raw archive: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+    try {
+      writeIndexMd(opts.outputDir, runIso);
+    } catch (e) {
+      console.error(
+        `ical-collector: failed to write INDEX.md: ${e instanceof Error ? e.message : String(e)}`,
+      );
     }
   } else {
     for (const [date, dayEvents] of byDate.entries()) {
@@ -216,18 +248,129 @@ async function runCollect(opts: CollectorOpts, selfEmails: string[]): Promise<nu
   return errors === 0 ? 0 : 1;
 }
 
+/**
+ * hendryman fork patch (2026-05-25): writes the daily file at
+ * `<outputDir>/<year>/<date>.md` AND implements merge-preserve so
+ * manual notes outside `## Calendar` survive re-sync (matches upstream
+ * recipes/calendar-to-brain.md:327-349).
+ */
 function writeDailyDigest(
-  rootDir: string,
+  outputDir: string,
   date: string,
   events: HelperEvent[],
   selfEmails: readonly string[],
 ): void {
   const year = date.slice(0, 4);
-  const dir = join(rootDir, 'brain', 'daily', 'calendar', year);
+  const dir = join(outputDir, year);
   ensureDir(dir);
   const path = join(dir, `${date}.md`);
-  const md = renderDailyDigest(date, events, { selfEmails });
-  writeFileSync(path, md, 'utf-8');
+  const newCalendarMd = renderDailyDigest(date, events, { selfEmails });
+  writeFileSync(path, mergePreserve(path, newCalendarMd), 'utf-8');
+}
+
+/**
+ * hendryman fork patch (2026-05-25): merge-preserve algorithm from
+ * recipes/calendar-to-brain.md:327-349.
+ *
+ * - File doesn't exist: write the new content verbatim.
+ * - File has '## Calendar': replace ONLY that section's body, preserving
+ *   everything before '## Calendar' and everything from the next H2
+ *   heading onward.
+ * - File exists but no '## Calendar': prepend the new content + '---' + existing.
+ */
+function mergePreserve(path: string, newCalendarMd: string): string {
+  if (!existsSync(path)) return newCalendarMd;
+  const existing = readFileSync(path, 'utf-8');
+  const calendarMarker = '## Calendar';
+  const idx = existing.indexOf(calendarMarker);
+  if (idx === -1) {
+    // No existing calendar section — prepend new content, keep existing as a separator block below.
+    return `${newCalendarMd.trimEnd()}\n\n---\n\n${existing}`;
+  }
+  // Find next H2 heading AFTER '## Calendar' (one that isn't '## Calendar' itself).
+  const afterCalendar = existing.slice(idx + calendarMarker.length);
+  const nextHeadingMatch = /\n## [^\n]/.exec(afterCalendar);
+  const before = existing.slice(0, idx);
+  if (nextHeadingMatch && nextHeadingMatch.index !== undefined) {
+    const after = afterCalendar.slice(nextHeadingMatch.index);
+    return `${before}${newCalendarMd.trimEnd()}\n${after}`;
+  }
+  // No following H2: just keep `before` and replace the whole tail with the new calendar section.
+  return `${before}${newCalendarMd.trimEnd()}\n`;
+}
+
+/**
+ * hendryman fork patch (2026-05-25): provenance archive at
+ * `<outputDir>/.raw/events-<ISO>.json` (matches
+ * recipes/calendar-to-brain.md:65). One file per RUN; old archives
+ * accumulate. Optionally GC older than N days later (deferred).
+ */
+function writeRawArchive(outputDir: string, events: HelperEvent[], runIso: string): void {
+  const dir = join(outputDir, '.raw');
+  ensureDir(dir);
+  // Sanitize ISO for filesystem use (no colons on FAT/SMB).
+  const safeIso = runIso.replace(/[:]/g, '-').replace(/\.\d+Z$/, 'Z');
+  const path = join(dir, `events-${safeIso}.json`);
+  writeFileSync(path, JSON.stringify({ runIso, count: events.length, events }, null, 2) + '\n', 'utf-8');
+}
+
+/**
+ * hendryman fork patch (2026-05-25): writes `<outputDir>/INDEX.md`
+ * summarizing what years are present and the date range per year.
+ * Matches recipes/calendar-to-brain.md:66.
+ */
+function writeIndexMd(outputDir: string, runIso: string): void {
+  const lines: string[] = [];
+  lines.push(`# Calendar Index`);
+  lines.push('');
+  lines.push(`_Last sync: ${runIso}_`);
+  lines.push('');
+  if (!existsSync(outputDir)) {
+    writeFileSync(join(outputDir, 'INDEX.md'), lines.join('\n'), 'utf-8');
+    return;
+  }
+  const yearDirs = readdirSyncSafe(outputDir)
+    .filter((name) => /^\d{4}$/.test(name))
+    .sort();
+  if (yearDirs.length === 0) {
+    lines.push('_(no daily files yet)_');
+  } else {
+    for (const year of yearDirs) {
+      const yearPath = join(outputDir, year);
+      const days = readdirSyncSafe(yearPath)
+        .filter((name) => /^\d{4}-\d{2}-\d{2}\.md$/.test(name))
+        .map((name) => name.replace(/\.md$/, ''))
+        .sort();
+      if (days.length === 0) continue;
+      const first = days[0];
+      const last = days[days.length - 1];
+      const span = first === last ? first : `${first} → ${last}`;
+      lines.push(`- **${year}** — ${days.length} day${days.length === 1 ? '' : 's'} (${span})`);
+    }
+  }
+  lines.push('');
+  writeFileSync(join(outputDir, 'INDEX.md'), lines.join('\n'), 'utf-8');
+}
+
+function readdirSyncSafe(path: string): string[] {
+  try {
+    return existsSync(path) ? readdirSync(path) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * hendryman fork patch (2026-05-25): resolve the canonical output dir.
+ *
+ *   1. --output-dir <path>        — explicit override
+ *   2. --sandbox <dir>            — dev/test re-root
+ *   3. default                    — ~/brain/daily/calendar (upstream canonical path)
+ */
+function resolveOutputDir(outputDirFlag: string | undefined, sandbox: string | undefined): string {
+  if (outputDirFlag) return outputDirFlag;
+  if (sandbox) return join(sandbox, 'brain', 'daily', 'calendar');
+  return join(homedir(), 'brain', 'daily', 'calendar');
 }
 
 function resolveRootDir(sandbox: string | undefined): string {

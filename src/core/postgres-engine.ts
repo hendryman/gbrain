@@ -99,7 +99,18 @@ export class PostgresEngine implements BrainEngine {
    * disconnect() on an instance-pool engine would fall through to
    * db.disconnect() and clobber the unrelated module-level connection.
    */
-  private _connectionStyle: 'instance' | 'module' | null = null;
+  // hendryman fork patch (2026-05-25): 'shared-module' is a new state for
+  // engines that found db.ts's module singleton ALREADY set on connect().
+  // Their disconnect() must NOT call db.disconnect() — that would clear a
+  // singleton this engine didn't initialize, breaking the owner.
+  //
+  // Bug class: lint.ts (and similar inline-engine helpers) create a fresh
+  // PostgresEngine, connect (no-op since singleton already up), then
+  // disconnect — which under the original 'module' style cleared the
+  // singleton, killing the worker mid-cycle. Repro: gbrain autopilot under
+  // Postgres → cycle.lint phase runs → singleton wiped → cycle.purge done
+  // → completeJob throws "connect() has not been called" → worker crashes.
+  private _connectionStyle: 'instance' | 'module' | 'shared-module' | null = null;
 
   /**
    * v0.30.1 (Fix 1 + X1 + T5): instance-owned ConnectionManager.
@@ -174,8 +185,20 @@ export class PostgresEngine implements BrainEngine {
       this.connectionManager.setReadPool(this._sql);
     } else {
       // Module-level singleton (backward compat for CLI main engine)
+      //
+      // hendryman fork patch (2026-05-25): probe whether the singleton was
+      // ALREADY set before our db.connect() call. db.connect() is idempotent
+      // (returns immediately if `sql` is set) so we need to detect ownership
+      // ourselves. If the singleton is already up, this engine is a SECONDARY
+      // consumer and must not tear it down at disconnect.
+      let singletonAlreadySet = false;
+      try {
+        db.getConnection();
+        singletonAlreadySet = true;
+      } catch { /* not yet connected — we'll own it after db.connect */ }
+
       await db.connect(config);
-      this._connectionStyle = 'module';
+      this._connectionStyle = singletonAlreadySet ? 'shared-module' : 'module';
 
       // v0.30.1: connection-manager wraps the module singleton.
       if (url) {
@@ -205,6 +228,11 @@ export class PostgresEngine implements BrainEngine {
     }
     if (this._connectionStyle === 'module') {
       await db.disconnect();
+      this._connectionStyle = null;
+    } else if (this._connectionStyle === 'shared-module') {
+      // hendryman fork patch (2026-05-25): we didn't initialize the
+      // singleton; don't tear it down. The owner (cli.ts's connectEngine for
+      // the worker subprocess, etc.) is responsible for disconnect.
       this._connectionStyle = null;
     }
     // else: nothing to disconnect (already done or never connected)

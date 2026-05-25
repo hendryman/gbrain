@@ -62,7 +62,8 @@ This is the dispatcher. Skills are the implementation. **Read the skill file bef
 | "Skillify this", "is this a skill?", "make this proper" | `skills/skillify/SKILL.md` |
 | "Compress my resolver", "AGENTS.md too large", "RESOLVER.md too big", "functional area dispatcher", "shrink routing table" | `skills/functional-area-resolver/SKILL.md` |
 | "Is gbrain healthy?", morning health check, skillpack-check | `skills/skillpack-check/SKILL.md` |
-| "harvest this skill into gbrain", "publish this skill to gbrain", "lift this skill upstream", "share this skill with other gbrain clients", "promote my skill to gbrain" | `skills/skillpack-harvest/SKILL.md` |
+| "harvest this skill into gbrain", "harvest my skill into gbrain", "publish this skill to gbrain", "publish my fork-only", "lift this skill upstream", "lift this skill back into gbrain", "share this skill with other gbrain clients", "share this skill with the gbrain", "promote my skill to gbrain", "promote this skill to gbrain", "want this skill in the gbrain bundle", "move my custom skill into the gbrain" | `skills/skillpack-harvest/SKILL.md` |
+| "process today's mail", "process today's apple mail", "read today's mail digest", "what did I miss in mail", "any unsent drafts", "mail catch-up", "apple mail digest" | `skills/apple-mail-enrich/SKILL.md` |
 | Post-restart health + auto-fix, "did the container restart break anything", smoke test | `skills/smoke-test/SKILL.md` |
 | Cross-modal review, second opinion | `skills/cross-modal-review/SKILL.md` |
 | "Validate skills", skill health check | `skills/testing/SKILL.md` |

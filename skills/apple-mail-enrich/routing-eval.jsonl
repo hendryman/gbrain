@@ -1,0 +1,7 @@
+{"intent": "can you process today's mail real quick", "expected_skill": "apple-mail-enrich"}
+{"intent": "process today's apple mail digest please", "expected_skill": "apple-mail-enrich"}
+{"intent": "go read today's mail digest for me", "expected_skill": "apple-mail-enrich"}
+{"intent": "any unsent drafts I should worry about", "expected_skill": "apple-mail-enrich"}
+{"intent": "I want a quick mail catch-up", "expected_skill": "apple-mail-enrich"}
+{"intent": "what did I miss in mail today", "expected_skill": "apple-mail-enrich"}
+{"intent": "show me my apple mail digest from today", "expected_skill": "apple-mail-enrich"}
