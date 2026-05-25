@@ -97,8 +97,21 @@ export async function initAuth(): Promise<void> {
   // injection vector even though `url` comes from googleapis SDK.
   execFile('open', [url], () => { /* fire-and-forget; browser launch is best-effort */ });
 
+  // hendryman fork (2026-05-25): 5-minute deadline on the browser callback
+  // so the CLI doesn't hang forever if the user closes the tab or never
+  // opens the URL. Plenty of time for a user to click through consent.
+  const OAUTH_TIMEOUT_MS = 5 * 60 * 1000;
   const code = await new Promise<string>((resolve, reject) => {
+    const deadline = setTimeout(() => {
+      server.close();
+      reject(new GoogleApiError(
+        'auth',
+        `Browser callback didn't arrive within ${OAUTH_TIMEOUT_MS / 1000}s. Re-run \`gbrain google-api auth-init\` and complete the browser consent flow.`,
+      ));
+    }, OAUTH_TIMEOUT_MS);
+    deadline.unref(); // don't block process exit when fulfilled normally
     server.on('request', (req, res) => {
+      clearTimeout(deadline);
       const u = new URL(req.url!, redirectUri);
       const c = u.searchParams.get('code');
       const err = u.searchParams.get('error');
@@ -137,6 +150,12 @@ export async function getAuthedClient(): Promise<OAuth2Client> {
     );
   }
   oauth2.setCredentials(tokens);
+  // hendryman fork (2026-05-25): the closure-captured `tokens` is
+  // load-bearing. Google's OAuth2 NEVER includes refresh_token in the
+  // rotation event (only on initial consent), so we need the closure's
+  // original `tokens.refresh_token` to survive into the merged write.
+  // newTokens always carries the fresh access_token + expiry_date, which
+  // override the stale closure values via spread order.
   oauth2.on('tokens', async (newTokens) => {
     const merged = { ...tokens, ...newTokens };
     await writeFile(TOKEN_PATH, JSON.stringify(merged, null, 2));

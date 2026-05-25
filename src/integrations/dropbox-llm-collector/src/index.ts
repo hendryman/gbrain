@@ -222,6 +222,16 @@ async function runPoll(opts: {
       }
 
       const filename = fileEntry.name;
+      // hendryman fork (2026-05-25): Dropbox returns the filename verbatim
+      // from its server-side metadata. The Dropbox UI rejects `/`, `\`, NUL,
+      // and a few others, but a path-traversal attempt via `..` is technically
+      // possible if a malicious folder hand-crafts entries with `..\foo` or
+      // similar through the API. Reject anything that could escape destDir.
+      if (filename.includes('/') || filename.includes('\\') || filename === '..' || filename === '.' || filename.includes('\0')) {
+        console.error(`dropbox-llm-collector: skipping suspicious filename ${JSON.stringify(filename)} for ${pathLower}`);
+        totalErrors++;
+        continue;
+      }
       const destPath = join(destDir, filename);
 
       try {
