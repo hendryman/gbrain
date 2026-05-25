@@ -175,6 +175,11 @@
       "description": "Consume Granola meeting digests, enrich people/companies/projects/meetings pages. Mail folder digests routed separately to OpenClaw granola-mail-drafter."
     },
     {
+      "name": "ical-enrich",
+      "path": "ical-enrich/SKILL.md",
+      "description": "Consume ical-collector daily calendar files and enrich people/companies/projects pages with meeting history. Mirrors apple-mail-enrich shape for calendar attendees."
+    },
+    {
       "name": "smoke-test",
       "path": "smoke-test/SKILL.md",
       "description": "Post-restart smoke tests + auto-fix for gbrain and OpenClaw environments"

@@ -1,0 +1,4 @@
+{"intent": "process today's calendar real quick", "expected_skill": "ical-enrich"}
+{"intent": "enrich the attendees from this week's meetings", "expected_skill": "ical-enrich"}
+{"intent": "do a calendar catch-up", "expected_skill": "ical-enrich"}
+{"intent": "any new meetings I need to enrich", "expected_skill": "ical-enrich"}
