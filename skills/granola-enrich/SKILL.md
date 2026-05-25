@@ -8,10 +8,11 @@ description: |
   detect entities, update people/companies/projects/meetings pages,
   flag action items, sync.
 
-  Special behavior: digests with `folders: ["Mail"]` get handed off to
-  the OpenClaw granola-mail-drafter skill (Phase 4) for email-draft
-  synthesis. This skill PROCESSES them as meetings (entity enrichment)
-  but leaves draft creation to the action skill.
+  Special behavior: digests in the user's draft-target folder (currently
+  "Write Email", slug `write-email/`) get handed off to the OpenClaw
+  granola-mail-drafter skill (Phase 4) for email-draft synthesis. This
+  skill PROCESSES them as meetings (entity enrichment) but leaves draft
+  creation to the action skill.
 triggers:
   - "process today's granola meetings"
   - "any new granola meetings"
@@ -60,12 +61,18 @@ If frontmatter `folders` contains a project name (e.g. "After The Algorithm", "c
 2. If exists, append timeline entry on project page.
 3. If not, create at `projects/<slug>.md` from template.
 
-### Phase 4: Mail folder special case
+### Phase 4: Draft-target folder special case
 
-If `folders: ["Mail"]`:
+If `folders: ["Write Email"]` (the user's draft-target folder; slug
+`write-email/`):
 - Do entity enrichment as above.
 - LEAVE the digest for the OpenClaw granola-mail-drafter skill to consume separately.
 - DON'T attempt draft creation here.
+
+If the user renames the Granola source folder, update BOTH this skill AND
+~/.openclaw/plugin-skills/granola-mail-drafter/SKILL.md to match the new
+folder name. The slug (lowercased + non-alphanum-to-dash) is what lands
+on disk under ~/.gbrain/integrations/granola/digests/.
 
 ### Phase 5: Sync
 
