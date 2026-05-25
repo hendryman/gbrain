@@ -1,0 +1,19 @@
+{
+  "name": "@gbrain/google-api",
+  "version": "0.1.0",
+  "description": "gbrain-internal Gmail + Tasks API wrapper (singleton OAuth)",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc -p ."
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "googleapis": "^144.0.0",
+    "commander": "^12.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.4.0"
+  }
+}
