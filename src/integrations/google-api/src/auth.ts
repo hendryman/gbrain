@@ -22,11 +22,16 @@ import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { GoogleApiError } from './types.js';
 
+// hendryman fork (2026-05-25): Tasks scope intentionally OMITTED. The user
+// runs tasks through iOS Reminders / Apple Calendar (Reminders are surfaced
+// via EventKit alongside calendar events). Adding Tasks back later just
+// means appending the scope here, enabling Google Tasks API in the GCP
+// console, and re-running `gbrain google-api auth-init`. The tasks.ts
+// helper functions stay in the package for future use.
 const SCOPES = [
   'https://www.googleapis.com/auth/gmail.compose',
   'https://www.googleapis.com/auth/gmail.send',
   'https://www.googleapis.com/auth/gmail.readonly',
-  'https://www.googleapis.com/auth/tasks',
 ];
 
 const SECRETS_DIR = join(homedir(), '.gbrain', 'secrets');
