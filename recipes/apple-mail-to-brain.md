@@ -23,6 +23,8 @@ cost_estimate: "$0"
 
 # Apple-Mail-to-Brain: Local Mail.app → Brain, No Cloud API
 
+> **Cross-reference**: this is the **Mac-local** path to mail ingestion (reads `~/Library/Mail/V10/MailData/Envelope Index` directly via better-sqlite3, no Google OAuth). For non-Mac installs or Gmail-API-only ingestion, see [`email-to-brain.md`](email-to-brain.md) — the factory Google-OAuth recipe is preserved unchanged for those installs. Mac users almost always want THIS recipe: Apple Mail aggregates iCloud + Exchange + Gmail-via-IMAP + On My Mac, so this single integration covers every account configured in Mail.app.
+
 Apple Mail aggregates every email account you have — iCloud, Exchange,
 delegated Google, On My Mac — into a single local SQLite store at
 `~/Library/Mail/V10/MailData/Envelope Index`. This sense reads that store

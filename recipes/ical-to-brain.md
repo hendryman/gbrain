@@ -23,6 +23,8 @@ cost_estimate: "$0"
 
 # iCal-to-Brain: Local Calendar.app → Brain via EventKit
 
+> **Cross-reference**: this is the **Mac-local** path to calendar ingestion (Swift EventKit helper, no Google OAuth). For non-Mac installs or Google-Calendar-API-only ingestion, see [`calendar-to-brain.md`](calendar-to-brain.md) — the factory recipe is preserved unchanged. Mac users almost always want THIS recipe: Apple Calendar aggregates iCloud + Exchange + Google + On My Mac in one local store.
+
 Apple Calendar.app aggregates every event source — iCloud, On My Mac,
 delegated Exchange/Google, subscribed calendars, birthdays — into a single
 local store. This sense reads that store via EventKit and emits gbrain's
