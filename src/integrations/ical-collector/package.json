@@ -1,0 +1,25 @@
+{
+  "name": "ical-collector",
+  "version": "0.1.0",
+  "description": "Spawn the Swift ical-helper, stream NDJSON events, render gbrain daily calendar digests.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "start": "node --enable-source-maps dist/index.js",
+    "probe": "node --enable-source-maps dist/index.js --probe"
+  },
+  "bin": {
+    "ical-collector": "dist/index.js"
+  },
+  "dependencies": {
+    "commander": "^12.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

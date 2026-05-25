@@ -1,0 +1,31 @@
+{
+  "name": "apple-mail-collector",
+  "version": "0.1.0",
+  "description": "Deterministic collector that reads the macOS Mail.app Envelope Index and emits gbrain-shaped daily JSON + markdown digests.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "start": "node --enable-source-maps dist/index.js",
+    "probe": "node --enable-source-maps dist/index.js --probe"
+  },
+  "bin": {
+    "apple-mail-collector": "dist/index.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.7.0",
+    "commander": "^12.1.0",
+    "mailparser": "^3.7.2",
+    "plist": "^3.1.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/mailparser": "^3.4.5",
+    "@types/node": "^22.10.0",
+    "@types/plist": "^3.0.5",
+    "typescript": "^5.7.2"
+  }
+}

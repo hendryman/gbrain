@@ -1,0 +1,6 @@
+version: "Apple Swift version 6.1 (swiftlang-6.1.0.110.21 clang-1700.0.13.3)"
+options: "2ef4fdd80e5ce69ac0d33b1cbadd25d9e2a385728761834871a6a79e68d74316"
+build_start_time: [1779651110, 768976000]
+build_end_time: [1779651134, 299162000]
+inputs:
+  "/Users/colossus/gbrain/src/integrations/ical-helper/Sources/ICalHelper/main.swift": [1779648985, 0]

@@ -1,0 +1,204 @@
+{
+  "builtTestProducts" : [
+
+  ],
+  "copyCommands" : {
+
+  },
+  "explicitTargetDependencyImportCheckingMode" : {
+    "none" : {
+
+    }
+  },
+  "generatedSourceTargetSet" : [
+
+  ],
+  "pluginDescriptions" : [
+
+  ],
+  "swiftCommands" : {
+    "C.ical-helper-arm64-apple-macosx15.0-release.module" : {
+      "executable" : "/Library/Developer/CommandLineTools/usr/bin/swiftc",
+      "fileList" : "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical_helper.build/sources",
+      "importPath" : "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/Modules",
+      "inputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/colossus/gbrain/src/integrations/ical-helper/Sources/ICalHelper/main.swift"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/swift-version--1AB21518FC5DEDBE.txt"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical_helper.build/sources"
+        }
+      ],
+      "isLibrary" : false,
+      "moduleName" : "ical_helper",
+      "moduleOutputPath" : "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/Modules/ical_helper.swiftmodule",
+      "objects" : [
+        "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical_helper.build/main.swift.o"
+      ],
+      "otherArguments" : [
+        "-target",
+        "arm64-apple-macosx14.0",
+        "-O",
+        "-j10",
+        "-DSWIFT_PACKAGE",
+        "-module-cache-path",
+        "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ModuleCache",
+        "-parseable-output",
+        "-Xfrontend",
+        "-entry-point-function-name",
+        "-Xfrontend",
+        "ical_helper_main",
+        "-parse-as-library",
+        "-swift-version",
+        "5",
+        "-F",
+        "/Library/Developer/CommandLineTools/Library/Developer/Frameworks",
+        "-sdk",
+        "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+        "-g",
+        "-Xcc",
+        "-isysroot",
+        "-Xcc",
+        "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+        "-Xcc",
+        "-fPIC",
+        "-Xcc",
+        "-g",
+        "-package-name",
+        "ical_helper"
+      ],
+      "outputFileMapPath" : "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical_helper.build/output-file-map.json",
+      "outputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical_helper.build/main.swift.o"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/Modules/ical_helper.swiftmodule"
+        }
+      ],
+      "prepareForIndexing" : false,
+      "sources" : [
+        "/Users/colossus/gbrain/src/integrations/ical-helper/Sources/ICalHelper/main.swift"
+      ],
+      "tempsPath" : "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical_helper.build",
+      "wholeModuleOptimization" : true
+    }
+  },
+  "swiftFrontendCommands" : {
+
+  },
+  "swiftTargetScanArgs" : {
+    "ical_helper" : [
+      "/Library/Developer/CommandLineTools/usr/bin/swiftc",
+      "-module-name",
+      "ical_helper",
+      "-package-name",
+      "ical_helper",
+      "-whole-module-optimization",
+      "-num-threads",
+      "10",
+      "-c",
+      "/Users/colossus/gbrain/src/integrations/ical-helper/Sources/ICalHelper/main.swift",
+      "-I",
+      "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/Modules",
+      "-target",
+      "arm64-apple-macosx14.0",
+      "-O",
+      "-j10",
+      "-DSWIFT_PACKAGE",
+      "-module-cache-path",
+      "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ModuleCache",
+      "-parseable-output",
+      "-Xfrontend",
+      "-entry-point-function-name",
+      "-Xfrontend",
+      "ical_helper_main",
+      "-parse-as-library",
+      "-swift-version",
+      "5",
+      "-F",
+      "/Library/Developer/CommandLineTools/Library/Developer/Frameworks",
+      "-sdk",
+      "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+      "-g",
+      "-Xcc",
+      "-isysroot",
+      "-Xcc",
+      "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+      "-Xcc",
+      "-fPIC",
+      "-Xcc",
+      "-g",
+      "-package-name",
+      "ical_helper",
+      "-driver-use-frontend-path",
+      "/Library/Developer/CommandLineTools/usr/bin/swiftc"
+    ]
+  },
+  "targetDependencyMap" : {
+    "ical_helper" : [
+
+    ]
+  },
+  "testDiscoveryCommands" : {
+
+  },
+  "testEntryPointCommands" : {
+
+  },
+  "traitConfiguration" : {
+    "enableAllTraits" : false
+  },
+  "writeCommands" : {
+    "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical-helper.product/Objects.LinkFileList" : {
+      "alwaysOutOfDate" : false,
+      "inputs" : [
+        {
+          "kind" : "virtual",
+          "name" : "<link-file-list>"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical_helper.build/main.swift.o"
+        }
+      ],
+      "outputFilePath" : "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical-helper.product/Objects.LinkFileList"
+    },
+    "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical_helper.build/sources" : {
+      "alwaysOutOfDate" : false,
+      "inputs" : [
+        {
+          "kind" : "virtual",
+          "name" : "<sources-file-list>"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/colossus/gbrain/src/integrations/ical-helper/Sources/ICalHelper/main.swift"
+        }
+      ],
+      "outputFilePath" : "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical_helper.build/sources"
+    },
+    "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/swift-version--1AB21518FC5DEDBE.txt" : {
+      "alwaysOutOfDate" : true,
+      "inputs" : [
+        {
+          "kind" : "virtual",
+          "name" : "<swift-get-version>"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Library/Developer/CommandLineTools/usr/bin/swiftc"
+        }
+      ],
+      "outputFilePath" : "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/swift-version--1AB21518FC5DEDBE.txt"
+    }
+  }
+}

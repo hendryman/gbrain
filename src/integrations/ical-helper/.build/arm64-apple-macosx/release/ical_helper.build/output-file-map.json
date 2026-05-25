@@ -1,0 +1,12 @@
+{
+  "": {
+    "dependencies": "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical_helper.build/ical_helper.d",
+    "object": "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical_helper.build/ical_helper.o",
+    "swift-dependencies": "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical_helper.build/master.swiftdeps"
+  },
+  "/Users/colossus/gbrain/src/integrations/ical-helper/Sources/ICalHelper/main.swift": {
+    "object": "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical_helper.build/main.swift.o",
+    "swiftmodule": "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical_helper.build/main~partial.swiftmodule",
+    "swift-dependencies": "/Users/colossus/gbrain/src/integrations/ical-helper/.build/arm64-apple-macosx/release/ical_helper.build/main.swiftdeps"
+  }
+}

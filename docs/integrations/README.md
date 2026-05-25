@@ -34,6 +34,8 @@ These are integration recipes your agent can set up for you. Run
 | [email-to-brain](../../recipes/email-to-brain.md) | Sense | credential-gateway | Gmail messages flow into entity pages via deterministic collector | 20 min |
 | [x-to-brain](../../recipes/x-to-brain.md) | Sense | — | Twitter timeline, mentions, keyword monitoring with deletion detection | 15 min |
 | [calendar-to-brain](../../recipes/calendar-to-brain.md) | Sense | credential-gateway | Google Calendar events become searchable daily brain pages | 20 min |
+| [ical-to-brain](../../recipes/ical-to-brain.md) | Sense | — | Local macOS Calendar.app events via EventKit (every source, no Google API) | 10 min |
+| [apple-mail-to-brain](../../recipes/apple-mail-to-brain.md) | Sense | — | Local macOS Mail.app messages via Envelope Index (every account, no Gmail API) | 5 min |
 | [meeting-sync](../../recipes/meeting-sync.md) | Sense | — | Circleback meeting transcripts auto-import with attendee propagation | 15 min |
 
 ### Manual Integration Guides
