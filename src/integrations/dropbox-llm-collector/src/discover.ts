@@ -83,9 +83,23 @@ export async function discoverProjectPaths(brainDir: string): Promise<string[]> 
 }
 
 /**
- * Recursively scan a Dropbox root path for folders named exactly `_llm`.
- * Returns their `path_lower` values. Used as fallback when no project files
- * declare explicit integrations.dropbox.paths entries.
+ * Discover Dropbox folders named exactly `_llm` directly under each
+ * immediate subfolder of `rootPath`.
+ *
+ * hendryman fork (2026-05-25): the v0.1 implementation used Dropbox's
+ * `filesListFolder({ recursive: true })` which enumerates EVERY entry
+ * under rootPath (folders + files + their entire subtrees). On a Dropbox
+ * with media-rich projects (RAW video, asset bundles, hundreds of
+ * thousands of render frames) that single call grinds for many minutes
+ * to tens of minutes and risks API timeout / quota burn for what is a
+ * bounded depth-2 search ("is there an _llm/ subdir directly under each
+ * project?").
+ *
+ * Fixed shape: depth-1 list of rootPath → for each subfolder, depth-1
+ * list to check for a direct `_llm` child. N+1 API calls where N =
+ * number of immediate subfolders under /Projects, each call being tiny.
+ * Concurrent with a small pool to keep wall-clock low on large project
+ * counts without flooding Dropbox's 5 req/s limit.
  */
 export async function discoverLlmFoldersRecursive(
   dbx: Dropbox,
@@ -93,24 +107,54 @@ export async function discoverLlmFoldersRecursive(
 ): Promise<string[]> {
   const llmPaths: string[] = [];
 
+  // Step 1: list immediate subfolders of rootPath (NOT recursive)
+  const projectFolders: string[] = [];
   try {
-    let res = await dbx.filesListFolder({ path: rootPath, recursive: true, include_media_info: false });
+    let res = await dbx.filesListFolder({ path: rootPath, recursive: false, include_media_info: false });
     for (const entry of res.result.entries) {
-      if (entry['.tag'] === 'folder' && entry.name === '_llm') {
-        if (entry.path_lower) llmPaths.push(entry.path_lower);
+      if (entry['.tag'] === 'folder' && entry.path_lower) {
+        projectFolders.push(entry.path_lower);
       }
     }
     while (res.result.has_more) {
       const cont = await dbx.filesListFolderContinue({ cursor: res.result.cursor });
       for (const entry of cont.result.entries) {
-        if (entry['.tag'] === 'folder' && entry.name === '_llm') {
-          if (entry.path_lower) llmPaths.push(entry.path_lower);
+        if (entry['.tag'] === 'folder' && entry.path_lower) {
+          projectFolders.push(entry.path_lower);
         }
       }
       res = { ...res, result: { ...cont.result } };
     }
   } catch (e: unknown) {
-    console.error(`dropbox-llm-collector: recursive scan of ${rootPath} failed: ${e instanceof Error ? e.message : String(e)}`);
+    console.error(`dropbox-llm-collector: depth-1 scan of ${rootPath} failed: ${e instanceof Error ? e.message : String(e)}`);
+    return [];
+  }
+
+  // Step 2: for each project folder, list its direct children and look
+  // for an `_llm` subfolder. Bounded concurrency keeps under Dropbox's
+  // 5 req/s sustained limit (we use 3 in-flight to stay safe).
+  const CONCURRENCY = 3;
+  for (let i = 0; i < projectFolders.length; i += CONCURRENCY) {
+    const batch = projectFolders.slice(i, i + CONCURRENCY);
+    const batchResults = await Promise.all(
+      batch.map(async (projPath) => {
+        try {
+          const res = await dbx.filesListFolder({ path: projPath, recursive: false, include_media_info: false });
+          for (const entry of res.result.entries) {
+            if (entry['.tag'] === 'folder' && entry.name === '_llm' && entry.path_lower) {
+              return entry.path_lower;
+            }
+          }
+        } catch (e: unknown) {
+          // 404 = empty/inaccessible folder; just skip
+          console.error(`dropbox-llm-collector: skip ${projPath}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        return null;
+      }),
+    );
+    for (const p of batchResults) {
+      if (p) llmPaths.push(p);
+    }
   }
 
   return llmPaths;
