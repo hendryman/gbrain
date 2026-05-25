@@ -1,0 +1,4 @@
+{"intent": "process today's granola meetings real quick", "expected_skill": "granola-enrich"}
+{"intent": "any new granola meetings since yesterday", "expected_skill": "granola-enrich"}
+{"intent": "do a granola catch-up", "expected_skill": "granola-enrich"}
+{"intent": "process the granola digests from today", "expected_skill": "granola-enrich"}

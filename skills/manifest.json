@@ -170,6 +170,11 @@
       "description": "Consume the apple-mail-collector daily digest and enrich brain pages. ALWAYS surfaces the 'Unsent drafts' reminder section so the user doesn't forget important mail they composed but never sent."
     },
     {
+      "name": "granola-enrich",
+      "path": "granola-enrich/SKILL.md",
+      "description": "Consume Granola meeting digests, enrich people/companies/projects/meetings pages. Mail folder digests routed separately to OpenClaw granola-mail-drafter."
+    },
+    {
       "name": "smoke-test",
       "path": "smoke-test/SKILL.md",
       "description": "Post-restart smoke tests + auto-fix for gbrain and OpenClaw environments"
