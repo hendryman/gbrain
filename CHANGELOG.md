@@ -2,6 +2,227 @@
 
 All notable changes to GBrain will be documented in this file.
 
+## [0.41.5.0] - 2026-05-28
+
+**Your granola meetings now write directly to `~/brain/meetings/` — and the transcript stays out of search.** Pre-v0.41.5 you had to manually move the collector's per-folder digests from `~/.gbrain/integrations/granola/digests/` into `~/brain/meetings/`, and every meeting's transcript got chunked and embedded into the brain DB so search results were dominated by half-coherent spoken-word phrases. This release fixes both. Meetings land at `~/brain/meetings/<date>-<slug>.md` automatically. Transcripts go to `<date>-<slug>.raw/transcript.txt` as a `.raw/` sidecar that gbrain's existing `pruneDir` skip rule never lets into the DB — but the file is on disk for a chat agent or you to scroll back through when you need the source. Plus: every granola folder that's a real project (your "Kaspar", "ATA Festival", "cineMINDS" — but NOT "Write Email", which you opt out of via a preferences file) auto-scaffolds a corresponding `~/brain/projects/<slug>.md` so your brain has somewhere to land the meeting's `project:` link.
+
+One-shot migration runs on the first v0.41.5 collector invocation. It walks every existing digest in your staging directory, transforms each to the new schema (transcript stripped from the body, written to the `.raw/` sidecar; new frontmatter fields injected; attendees + calendar metadata preserved verbatim), writes the result to `~/brain/meetings/`, and scaffolds project pages for non-excluded folders. Idempotent via a `migrated_to_brain_at` state stamp — re-runs are no-ops. The staging directory stays in place as a backup until you delete it manually.
+
+This wave also bundles three fixes to v0.41.4's `synthesize_projects` phase that I should have planned the first time around (see the v0.41.4 postmortem in the linked plan file). The phase now (a) pre-flight-checks chat-provider availability and emits ONE clean "skipped: no chat key" instead of N copies of the same per-scaffold error; (b) strips any stray `## Sources` section from the LLM output so it doesn't duplicate the scaffold's canonical one; (c) upgrades placeholder titles like `2026 innosuisse booster` to the LLM's proposed proper title via a heuristic that detects the lowercase-folder-derived shape.
+
+## To take advantage of v0.41.5.0
+
+`gbrain upgrade` handles the schema work (none needed — this release is data-plane only). After upgrade:
+
+```bash
+# 1. Rebuild + redeploy the granola collector (the LaunchAgent runs the
+#    compiled JS from ~/.gbrain/integrations/granola-collector/):
+cd ~/gbrain/src/integrations/granola-collector
+bun run build
+cp dist/*.js ~/.gbrain/integrations/granola-collector/
+
+# 2. Trigger the collector once. The one-shot migration runs automatically
+#    on first invocation. Preferences.yaml gets created with "Write Email"
+#    excluded by default; edit it if you want other folders excluded.
+launchctl kickstart -k gui/$UID/com.gbrain.granola
+tail -1 ~/.gbrain/integrations/granola/heartbeat.jsonl
+# Expect (first run): the stderr log shows
+#   granola-collector: migration done — walked=N migrated=N scaffolds=K ...
+
+# 3. Inspect what landed:
+ls ~/brain/meetings/        # one .md per meeting + one .raw/ sidecar each
+ls ~/brain/projects/        # new scaffolds for each granola folder
+cat ~/.gbrain/integrations/granola/preferences.yaml  # the exclusion list
+
+# 4. Run sync to ingest the new shape:
+gbrain sync
+gbrain query "kaspar" --type meeting   # finds your meetings
+gbrain query "<phrase from a transcript>"   # should NOT match — transcripts no longer in DB
+
+# 5. Later runs are idempotent — migration never re-runs:
+launchctl kickstart -k gui/$UID/com.gbrain.granola
+# stderr no longer says "running one-shot staging migration"
+```
+
+The staging directory `~/.gbrain/integrations/granola/digests/` stays in place as a backup. Once you've verified everything looks right, you can `rm -rf` it.
+
+### Itemized changes
+
+#### Granola wave
+
+- **New `src/integrations/granola-collector/src/scaffold.ts`** — `slugify()` + `writeProjectScaffoldIfMissing()`. The `slugify` is a verbatim copy of dropbox-llm's `slugify` so the two collectors agree on slug shape (granola "Kaspar" and dropbox "Kaspar" both → `projects/kaspar.md`). The drift guard at `test/integrations/scaffold-drift.test.ts` compares the two function bodies via SHA-256 hash and fails CI if they diverge. The `writeProjectScaffoldIfMissing` is INTENTIONALLY different from dropbox-llm's — granola folders have associated meetings (no source documents), so the scaffold is bare (no `## Sources` section, no `_to fill_` placeholders); the synthesize_projects phase deliberately doesn't try to LLM-synthesize a granola scaffold from non-existent sources.
+- **New `src/integrations/granola-collector/src/preferences.ts`** — loads `~/.gbrain/integrations/granola/preferences.yaml`. Hand-rolled tiny YAML parser (no new runtime dep for the package). On first run, writes a default file with header comments + "Write Email" as the only excluded folder. Throws `GranolaPreferencesError` on shape violations (non-array, empty entries, scalar instead of list).
+- **New `src/integrations/granola-collector/src/transcript.ts`** — pure helpers: `extractTranscriptFile(transcript[])` formats TSV-style as `<HH:MM:SS>\t<speaker>\t<text>` per segment; `transcriptCompanionPath(brainDir, slug)` returns the absolute `.raw/transcript.txt` path; `writeTranscriptAtomic(path, body)` does atomic `.tmp + rename`.
+- **New `src/integrations/granola-collector/src/migrate.ts`** — one-shot staging→brain migration. `migrateStagingDigests({stagingDir, brainDir, excludeFolders, state})` walks every existing digest, preserves the original frontmatter block verbatim (so attendees + calendar metadata survive), strips the inline `## Transcript` section to a `.raw/` sidecar, injects new frontmatter fields (`granola_folder`, `project`, `transcript_path`, `has_raw_transcript`), and writes to `~/brain/meetings/`. Auto-scaffolds project pages for non-excluded folders. Idempotent via `state.migrated_to_brain_at`. Per-file `existsSync` check prevents overwriting user-edited copies.
+- **Edited `src/integrations/granola-collector/src/digest.ts`** — `renderDigest()` no longer emits a `## Transcript` section. New frontmatter fields per the schema above. Accepts `excluded: boolean` to know whether to omit the `project:` field. Slug + display-name derived via the shared `scaffold.ts` helpers.
+- **Edited `src/integrations/granola-collector/src/index.ts`** — adds `--brain-dir` CLI flag (default `~/brain`); loads preferences on every run; runs one-shot migration when `state.migrated_to_brain_at` is unset; writes meetings DIRECTLY to `~/brain/meetings/` and transcripts to `.raw/` sidecars; auto-scaffolds project pages once per folder per run (skipping sentinels like `_unfiled` and user-excluded folders); heartbeat extended with `transcripts_written` + `scaffolds_created` counters.
+- **Edited `src/integrations/granola-collector/src/types.ts`** — `State` gains optional `migrated_to_brain_at?: string | null` field. Pre-v0.41.5 state.json files don't have this field; the collector treats absent/null identically as "run migration on next invocation."
+
+#### Sentinel safety guard
+
+When a granola note has no `folder_membership`, the collector substitutes `_unfiled` as the bucket name. The slugified form is `unfiled`. v0.41.5 hardcodes a `SENTINEL_NEVER_SCAFFOLD` set containing both forms — meetings still migrate to `~/brain/meetings/` correctly, but no `projects/unfiled.md` page is auto-created. Separate from user preferences (which exist for genuine folders).
+
+#### v0.41.4 postmortem fixes (bundled in this wave)
+
+The previous wave shipped synthesize_projects without a planning pass. Three fixes ride here:
+
+- **Pre-flight chat-provider check** at `runSynthesizeProjectsCore` entry. Without it, the orchestrator walked every scaffold and emitted N identical "Anthropic chat requires ANTHROPIC_API_KEY" failures. Now it short-circuits with ONE `status: 'skipped', reason: 'chat provider not configured...'` result. Test seam: `_isAvailableFn` injection lets the integration tests cover this branch without env mutation.
+- **`## Sources` strip from LLM body.** The prompt says "do NOT include `## Sources`" but the LLM might slip. `buildMergedPageContent` now strips any `## Sources` (and everything after) from the LLM's output before appending the scaffold's canonical Sources section. No more duplicate-heading bug.
+- **Title upgrade heuristic.** Scaffolds carry `title: 2026 innosuisse booster` (lowercased from folder name). The LLM proposes `title: 2026 Innosuisse Booster — RoleplayOS`. `mergeFrontmatter` now detects the placeholder shape via `/^[0-9a-z][a-z0-9 -]*$/.test(originalTitle)` and accepts the LLM's title in that case. User-edited titles (capitals, em-dashes) are preserved.
+- **Test seams**: `runSynthesizeProjectsCore` opts gain `_gatewayChatFn`, `_resolveEntitySlugFn`, `_isAvailableFn` so the 3 new integration cases in `test/cycle-synthesize-projects.test.ts` (happy path with stubbed gateway, budget cap exceeded mid-run, no-chat-key skip) drive the orchestrator end-to-end without touching the real gateway.
+
+**Deferred to v0.42+** (filed in the plan postmortem): temperature pinning (requires extending `ChatOpts`); AbortSignal threading through `gateway.chat`; USER.md → project scaffold scanner (the bigger gap atlas surfaced — 9+ active projects with no scaffold).
+
+#### Tests
+
+- `test/integrations/granola-preferences.test.ts` (13 cases) — parser happy paths, error surfaces, first-run default write, edit + re-read.
+- `test/integrations/granola-transcript.test.ts` (12 cases) — TSV format, speaker fallback, multi-segment join, tab/newline defang, path helpers, atomic write contract.
+- `test/integrations/granola-migrate.test.ts` (13 cases) — splitFrontmatter, splitTranscript, transformOneDigest, end-to-end happy path, exclusion-list behavior, idempotency (already_migrated + per-file existsSync), multi-folder walk, sentinel-folder skip-scaffold regression.
+- `test/integrations/granola-digest-v0_41_5.test.ts` (10 cases) — new frontmatter shape, omitted `project:` when excluded, transcript fields present/absent, no `## Transcript` section regression.
+- `test/integrations/scaffold-drift.test.ts` (1 case) — SHA-256 hash compare of the two collectors' `slugify` function bodies. Fails loud if they drift.
+- `test/cycle-synthesize-projects.test.ts` (42 cases, was 38) — adds 4 new integration tests for the pre-flight + budget + title + entity-stub paths.
+
+Total: 91 new tests; 0 regressions.
+
+## [0.41.4.0] - 2026-05-28
+
+**The autopilot now FILLS your project scaffolds, not just creates them.** v0.41.3.0 left a stub at `~/brain/projects/<name>.md` with three empty slots (What / Why now / Next) and source-document links. You still had to read the PDFs and fill it in by hand. This release adds a new `synthesize_projects` cycle phase: every autopilot tick walks pages that still contain `_to fill_` placeholders, reads the corresponding `sources/<slug>/_md/*.md` companions, and calls Sonnet to populate the page. Same call automatically writes `confidence: low` stub pages for every named person and company found in the source documents — deduped against existing canonicals via `resolveEntitySlug` so a partner already on a person page never gets a duplicate.
+
+The IRON-RULE invariants from v0.41.3.0's scaffold pattern hold all the way through. Once a scaffold has `synthesized_at` stamped on its frontmatter, the phase no-ops on subsequent ticks. If you edit ANY of the placeholders by hand, the page is immediately disqualified from re-synthesis (the predicate stops matching). Your edits survive forever.
+
+Cost-bounded by default: `synthesize_projects` walks at most $5 of Sonnet credits per cycle (~35 typical scaffolds), then stops with a budget-cap message. Operators override via `--max-usd N` on the new `gbrain synthesize-project` CLI for ad-hoc runs.
+
+## To take advantage of v0.41.4.0
+
+`gbrain upgrade` handles this release (data-plane only, no migrations). After upgrade:
+
+```bash
+# 1. Configure a chat provider if you haven't already. The phase uses your
+#    resolved `reasoning` tier — Anthropic Sonnet by default:
+gbrain config set anthropic_api_key sk-ant-...
+
+# 2. Manually run the new phase against a specific scaffold to verify:
+gbrain synthesize-project projects/2026-innosuisse-booster --dry-run --max-usd 1
+# Preview shows: scanned, would-write counts, estimated cost.
+
+# 3. Run for real:
+gbrain synthesize-project projects/2026-innosuisse-booster
+
+# 4. Verify the page got populated + entity stubs were created:
+cat ~/brain/projects/2026-innosuisse-booster.md   # Status section now filled
+ls ~/brain/people/ | head                          # new low-confidence stubs
+
+# 5. (Optional) Walk every pending scaffold in one go, with a $5 cap:
+gbrain synthesize-project --all --max-usd 5
+```
+
+The autopilot's nightly cycle now does step 5 automatically — every tick after this upgrade.
+
+### Itemized changes
+
+#### New `synthesize_projects` cycle phase
+
+- **New library `src/core/cycle/synthesize-projects.ts`** — pure orchestrator with stubbable injection points (`gatewayChatFn`, `resolveEntitySlugFn`). Walks scaffolds via SQL predicate (compiled_truth LIKE `'%_to fill_%'` AND frontmatter.synthesized_at IS NULL AND deleted_at IS NULL AND (type='project' OR slug LIKE 'projects/%')). For each: reads source companions from `sources/<slug>/_md/`, calls Sonnet with a structured-output prompt, validates the JSON response (slug regex `^(people|companies)/[a-z0-9][a-z0-9-]*$`, body min 50 chars), writes the synthesized page via `importFromContent` with `forceRechunk: true`, creates entity stubs deduped via `resolveEntitySlug`.
+- **New cycle phase `synthesize_projects`** in `src/core/cycle.ts:ALL_PHASES`. Runs AFTER `synthesize` (so any newly-discovered project pages from the transcript synth land in the candidate set) and BEFORE `extract` (so extract's link/timeline walk sees the populated bodies + new entity stubs). Declared `scope: 'mixed'` in `PHASE_SCOPE` (per-source companions in, brain-global people/companies stubs out) and added to `NEEDS_LOCK_PHASES`. `CycleReport.totals` gains 4 additive keys (`projects_synthesized`, `project_entity_stubs_created`, `project_entity_stubs_deduped`, `project_synthesis_cost_usd`); `schema_version` stays `"1"`.
+- **New CLI `gbrain synthesize-project [<slug>] [--all] [--dry-run] [--force] [--max-usd N] [--limit N] [--model M] [--json]`** at `src/commands/synthesize-project.ts`. Bare project names auto-prefix (`2026-innosuisse-booster` → `projects/2026-innosuisse-booster`). `--force` bypasses the `synthesized_at` gate for iteration on the prompt or after manual edits. Stable JSON envelope (`schema_version: 1`) with per-scaffold + totals.
+- **New doctor check `synthesize_projects_health`** counts pending scaffolds, sample-prints up to 3 slugs in the message, suggests `gbrain synthesize-project` as the paste-ready fix. Never warns or fails — pending scaffolds are normal interim state.
+- **Phase ordering rationale**: scaffolds need source companions (from `convert_binaries`) AND need to be in DB (from `sync`). So `synthesize_projects` necessarily runs after both. Placed adjacent to `synthesize` because both phases share the "read transcripts/sources, write brain pages via LLM" pattern.
+
+#### IRON-RULE safety contracts (mirrors v0.41.3.0 scaffold pattern)
+
+- **User edits NEVER overwritten.** If you edit any of the `_to fill_` placeholders, the predicate stops matching and the phase no-ops forever after — even if `synthesized_at` is unset.
+- **Re-runs are no-ops.** After successful synthesis, `synthesized_at` lands on the frontmatter; the predicate filters the page out. `--force` bypasses this gate for explicit re-runs.
+- **Entity-stub dedup via `resolveEntitySlug`.** Before creating `people/jokeit-hennric`, the orchestrator runs the same fuzzy-resolve chain that everything else in the brain uses. Existing canonicals win; stubs only land when no canonical resolves.
+- **Trust boundary stays subagent-equivalent.** Writes go through `importFromContent` with `sourceId='default'`. No MCP / remote path involved — this is autopilot orchestration only. Stubs land with `confidence: low` and `auto_generated_by: synthesize_projects` frontmatter so doctor + `enrich` can flag them for follow-up.
+- **Cost-bounded.** Each scaffold's input + output tokens are tracked; the orchestrator refuses to start a new scaffold when projected total exceeds `maxUsd` (default 5.00). Phase aggregate cost is stamped into `CycleReport.totals.project_synthesis_cost_usd`.
+
+#### Tests
+
+- `test/cycle-synthesize-projects.test.ts` (38 cases) — pure-helper coverage:
+  - `findScaffoldsNeedingSynthesis` predicate against real PGLite (slug-prefix matching, type-bypass, soft-delete exclusion, synthesized_at gating + `--force` bypass, `onlySlug` targeting, `limit` capping, `sources_dir` frontmatter extraction).
+  - `readSourceCompanions` real-fs walk (empty dir, missing dir, non-.md skipped, sorting).
+  - `buildSynthesisUserMessage` includes scaffold body + every companion.
+  - `parseSynthesisOutput` accepts/rejects 11 input shapes (code-fence stripping, slug regex, type enum, path-traversal rejection, too-short body, additional_frontmatter validation, why_in_sources truncation).
+  - `mergeFrontmatter` (original wins, tags unioned + deduped + sorted, synthesized_at always stamped).
+  - `buildMergedPageContent` preserves the scaffold's `## Sources` section, strips LLM-emitted stray frontmatter.
+- `test/phase-scope-coverage.test.ts` + `test/core/cycle.serial.test.ts` bumped to 21 phases.
+
+Total: 38 new tests, 0 regressions in existing suites.
+
+#### Pre-flight: requires a chat provider
+
+Unlike v0.41.3.0 (which is LLM-free, just `markitdown`), this phase REQUIRES a chat-provider API key. On a brain without `ANTHROPIC_API_KEY` (or whatever provider you've routed `models.synthesize_projects` to), the phase logs `gateway.chat failed: Anthropic chat requires ANTHROPIC_API_KEY.` per scaffold and marks them all `failed`. The doctor check still surfaces pending counts so you can see "what's waiting" before adding the key.
+
+## [0.41.3.0] - 2026-05-27
+
+**Drop a PDF, Word doc, PowerPoint, or Excel sheet anywhere your brain watches — within five minutes it's searchable.** Until today, the brain ingested markdown and nothing else. PDFs and Office documents sat on disk as silent reference attachments your agent could never find via `gbrain search`. This release wires Microsoft's MarkItDown CLI through the autopilot's cycle so every watched folder gets a `_md/` subfolder of markdown companions, refreshed on every change and unlinked when the source binary disappears. Drop a brief into `~/brain/inbox/`, or let the dropbox-llm collector cache new project documents from your Dropbox `_llm/` folders, and the text is in the brain DB within one autopilot tick.
+
+The dropbox-llm collector grows two companion features in the same release: deletion mirroring (delete a file in Dropbox, the local cache + DB row both follow within 5 minutes via the existing soft-delete pipeline) and project scaffolding (the first time the collector sees a new `_llm/` folder, it writes a stub `~/brain/projects/<slug>.md` listing the sources with links). The scaffold is user-owned thereafter — the collector NEVER overwrites it on subsequent runs, so any synthesis you (or your agent) writes against it survives forever.
+
+Architecturally the extractor is decoupled from any collector. A new `convert_binaries` cycle phase walks every path declared in your brain repo's `gbrain.yml` `binary_watch:` section; collectors just drop binaries into watched folders and let the universal phase pick them up. The same library backs a new `gbrain extract-binaries [<path>]` CLI for ad-hoc runs against any folder (including `~/Downloads/`). MarkItDown is `pipx install 'markitdown[all]'`; doctor's new `binary_extract_health` check surfaces a paste-ready hint if it's missing.
+
+## To take advantage of v0.41.3.0
+
+`gbrain upgrade` handles the schema work (none needed — this release is data-plane only). After upgrade:
+
+```bash
+# 1. Install MarkItDown one-time (free, offline, ~30s on a fast machine):
+brew install pipx                       # if you don't already have it
+pipx install 'markitdown[all]'
+
+# 2. Tell your brain which folders to watch — add to ~/brain/gbrain.yml:
+cat >> ~/brain/gbrain.yml <<'EOF'
+binary_watch:
+  paths:
+    - sources/
+    - inbox/
+EOF
+
+# 3. Run the cycle once to exercise the new phase:
+gbrain dream --phase convert_binaries
+
+# 4. Verify companions landed under _md/ subfolders:
+ls ~/brain/sources/*/_md/
+
+# 5. Verify gbrain doctor is green on the new check:
+gbrain doctor | grep binary_extract_health
+# Expected: [OK] binary_extract_health: binary_watch configured: 2 path(s), 4 format(s), converter='markitdown' on PATH.
+```
+
+If `gbrain doctor` warns the converter isn't on PATH, the install hint is paste-ready in the warning message.
+
+### Itemized changes
+
+#### Binary extraction pipeline (universal — any watched folder)
+
+- **New library `src/core/binary-extract/`** with two pure modules: `extract.ts` (single-file `extractBinary(path) → ExtractResult` tagged union with argv-only invocation, oversize/empty/converter-missing skips, timeout + non-zero-exit failures) and `sync-folder.ts` (recursive folder synchronizer with forward pass for fresh companions + reverse pass for orphan unlinks).
+- **New config loader `src/core/binary-watch-config.ts`** parses the `binary_watch:` section of `gbrain.yml`. Validates: paths repo-relative + no traversal, formats lowercase no-dot, `output_subdir` matches `/^[a-z_][a-z0-9_-]*$/` (accepts the default `_md`), positive integer `max_bytes`, no-slash `converter`.
+- **New `convert_binaries` cycle phase** in `src/core/cycle.ts` runs between `backlinks` and `sync` so freshly-extracted `.md` lands on disk before sync walks the git diff. `CycleReport.totals` gains 5 new keys (`binaries_extracted`, `binaries_unchanged`, `binary_companions_deleted`, `binary_extract_failures`, `binary_extract_skipped`); `schema_version` stays at `"1"` (additive).
+- **New CLI `gbrain extract-binaries [<path>] [--all] [--dry-run] [--json]`** at `src/commands/extract-binaries.ts`. No path arg → walks every configured `binary_watch.paths`. Explicit path arg → one-shot against any folder, even outside the brain repo. JSON envelope is stable (`schema_version: 1`).
+- **New doctor check `binary_extract_health`** at `src/commands/doctor.ts`. Silently OK when the feature isn't opted into. Warns with paste-ready `pipx install 'markitdown[all]'` hint when configured-but-not-installed. Fails with config-edit hint on a malformed `binary_watch` section.
+- **Companion convention**: `<folder>/_md/<basename>.md` per binary. Companion filename keeps the binary extension (`foo.pdf.md`, not `foo.md`) so a PDF + DOCX with the same stem coexist. Frontmatter declares `type: source-document`, `source_path`, `source_kind: binary-extract`, `extracted_via: markitdown`, `extracted_at: <ISO>`. No `slug:` field — gbrain derives from path to avoid the SLUG_MISMATCH class.
+- **Walk safety**: defers to `src/core/sync.ts:pruneDir` so `node_modules`, dot-dirs, `*.raw`, `ops/`, and submodule directories are invisible. Skips `output_subdir` recursively so `_md/_md/` cannot happen.
+- **Atomic writes**: every companion lands via `<target>.md.tmp` + `rename()` so a mid-write crash never leaves a partial file that sync would ingest.
+
+#### dropbox-llm collector — deletion mirroring + project scaffolds
+
+- **Deletion mirroring**: the collector now handles Dropbox `.tag === 'deleted'` cursor events. When a file disappears upstream, the local cache binary is `unlink`ed and removed from `state.json` fingerprints. The companion `.md` under `_md/` (owned by the `convert_binaries` phase) gets unlinked on the next autopilot tick via its reverse-pass. `gbrain sync` propagates the deletion to the DB via the existing v0.26.5 soft-delete path; autopilot's `purge` phase hard-deletes after 72h.
+- **Project scaffolds**: the first time the collector sees a `_llm/` folder with cached files, it writes `~/brain/projects/<slug>.md` with frontmatter and a starter source-list. **Idempotent — never overwrites an existing scaffold.** Your edits survive every subsequent run.
+- **Heartbeat extended** with `deleted` and `scaffolds_created` counters in `~/.gbrain/integrations/dropbox-llm/heartbeat.jsonl`.
+- **Pure helpers in `scaffold.ts`** so the writer can be unit-tested from gbrain's main `bun test` infra without pulling in the dropbox runtime dependency.
+
+#### Tests
+
+- `test/binary-watch-config.test.ts` (35 cases) — config loader contracts: opt-in absence semantics, parse errors, empty/invalid paths, invalid output_subdir/formats/max_bytes/converter, happy paths with defaults.
+- `test/binary-extract/extract.test.ts` (27 cases) — `extractBinary` with stubbed `execFileSync`: every ExtractResult variant, argv-only invocation regression, oversize boundary, empty-output 16-char floor.
+- `test/binary-extract/sync-folder.test.ts` (21 cases) — real fs in tmpdir: first-run forward pass, mtime-gated staleness, reverse-pass orphan unlink, recursion safety (no `_md/_md/`), `pruneDir` exclusion, atomic write contract, filename-with-spaces handling, filename-collision separation.
+- `test/cycle-convert-binaries.test.ts` (9 cases) — phase wrapper: feature opt-in, config errors, dry-run, happy path, converter-missing graceful path, schema_version stability.
+- `test/extract-binaries-cli.test.ts` (9 cases) — CLI dispatch: --help, explicit-path mode, JSON envelope, error paths.
+- `test/doctor-binary-extract-health.test.ts` (7 cases) — opt-in absence, config errors, converter-missing warn, on-PATH ok.
+- `test/integrations/dropbox-llm-scaffold.test.ts` (17 cases) — scaffold writer + slug/display helpers: idempotence (user edits survive), no-slug frontmatter, deterministic source-list ordering, atomic write.
+
+Total: 125 new tests; 0 regressions in existing suites.
+
 ## [0.41.2.0] - 2026-05-24
 
 **Your brain can now hold three lenses on the same data at once: creator, investor, engineer.** If you write content AND evaluate deals AND ship code, your old setup probably had three different agents pulling from three different mental models. This release ships four bundled "schema packs" that turn one brain into a multi-lens substrate: atoms + concepts join facts + takes as first-class units; gstack's typed learnings flow into the brain as first-class pages; the calibration profile that tracks how often you're wrong widens past its `{}` placeholder to score multiple domains side by side; and a one-shot migration importer lifts your OpenClaw's 13K atoms + 11K concepts into gbrain with permanent slug-keyed idempotency. Activate `gbrain-everything` and the dream cycle runs every pack-declared phase, the calibration profile produces all 7 domain scorecards in one query, and your gstack engineering learnings start appearing as queryable brain pages within seconds of being written.

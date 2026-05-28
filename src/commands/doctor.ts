@@ -612,6 +612,19 @@ export async function doctorReportRemote(engine: BrainEngine): Promise<DoctorRep
   // fix hint.
   checks.push(await checkBrainstormHealth(engine));
 
+  // 9c. v0.41+ binary_extract_health: surfaces (a) whether gbrain.yml's
+  // binary_watch section is configured, (b) whether the configured
+  // converter (default markitdown) is on PATH. Silent ok-skipped when
+  // the feature isn't opted into. Warn with paste-ready install hint
+  // when the converter is missing but the feature is configured.
+  checks.push(await checkBinaryExtractHealth(engine));
+
+  // 9d. v0.41.4.0 synthesize_projects_health: counts project scaffolds that
+  // need synthesis (have `_to fill_` placeholders + no `synthesized_at`
+  // frontmatter). Suggests a paste-ready CLI invocation when scaffolds are
+  // pending. Silent ok when zero scaffolds match.
+  checks.push(await checkSynthesizeProjectsHealth(engine));
+
   // 10. v0.36.1.0 Hindsight calibration wave (T12) — four new checks:
   //   - abandoned_threads: high-conviction takes never revisited
   //   - calibration_freshness: profile is older than 7 days
@@ -1253,6 +1266,162 @@ export async function checkBrainstormHealth(engine: BrainEngine): Promise<Check>
       message: `Migration v79 applied; tracking enabled. calibration_profiles table missing (pre-v0.36.1 brain) — judge runs unbiased.`,
     };
   }
+}
+
+/**
+ * v0.41+ binary_extract_health doctor check.
+ *
+ * Surfaces readiness of the binary→markdown extractor pipeline. Three
+ * signals:
+ *   1. Whether gbrain.yml has a `binary_watch` section (feature is
+ *      opt-in; absent → silent ok, no nagging).
+ *   2. Whether the configured converter (default `markitdown`) is on
+ *      PATH. Missing → warn with paste-ready `pipx install` hint.
+ *   3. Whether the section itself parses (BinaryWatchConfigError →
+ *      fail with paste-ready config-edit hint).
+ *
+ * Deliberately does NOT scan recent cycle reports for failures here;
+ * that path will land alongside the doctor remediation-plan generator
+ * in a follow-up wave. For now, the cycle report itself surfaces failed
+ * extractions in its details block when operators run `gbrain dream`.
+ */
+export async function checkBinaryExtractHealth(engine: BrainEngine): Promise<Check> {
+  const repoPath = await engine.getConfig('sync.repo_path').catch(() => null as string | null);
+  if (!repoPath) {
+    return {
+      name: 'binary_extract_health',
+      status: 'ok',
+      message:
+        'No brain repo configured — binary_watch feature opt-in only after `gbrain init`.',
+    };
+  }
+
+  let config: { converter: string; paths: string[]; formats: string[] } | null;
+  try {
+    const { loadBinaryWatchConfig } = await import('../core/binary-watch-config.ts');
+    config = loadBinaryWatchConfig(repoPath);
+  } catch (e) {
+    // BinaryWatchConfigError → fail with paste-ready fix hint.
+    const msg = e instanceof Error ? e.message : String(e);
+    return {
+      name: 'binary_extract_health',
+      status: 'fail',
+      message: `binary_watch section in ${repoPath}/gbrain.yml is invalid: ${msg}`,
+    };
+  }
+
+  if (!config) {
+    return {
+      name: 'binary_extract_health',
+      status: 'ok',
+      message:
+        'binary_watch not configured (feature opt-in). To enable: add a `binary_watch:` section to gbrain.yml.',
+    };
+  }
+
+  // Probe the configured converter on PATH. execFileSync('which', [name]) +
+  // catch for missing. Cheap (a few ms) — runs once per doctor invocation.
+  const { execFileSync } = await import('child_process');
+  let converterAvailable = false;
+  try {
+    execFileSync('which', [config.converter], { stdio: 'pipe', timeout: 2000 });
+    converterAvailable = true;
+  } catch {
+    converterAvailable = false;
+  }
+
+  if (!converterAvailable) {
+    const installHint =
+      config.converter === 'markitdown'
+        ? `pipx install 'markitdown[all]'`
+        : `(install the '${config.converter}' CLI; see its docs)`;
+    return {
+      name: 'binary_extract_health',
+      status: 'warn',
+      message:
+        `binary_watch configured but converter '${config.converter}' not found on PATH. ` +
+        `The convert_binaries cycle phase will skip every binary until installed. ` +
+        `Fix: \`${installHint}\``,
+    };
+  }
+
+  return {
+    name: 'binary_extract_health',
+    status: 'ok',
+    message:
+      `binary_watch configured: ${config.paths.length} path(s), ` +
+      `${config.formats.length} format(s), converter='${config.converter}' on PATH.`,
+  };
+}
+
+/**
+ * v0.41.4.0 synthesize_projects_health doctor check.
+ *
+ * Counts project scaffolds that still need LLM synthesis. The predicate
+ * mirrors what `runSynthesizeProjectsCore` actually walks:
+ *   - type='project' OR slug LIKE 'projects/%'
+ *   - compiled_truth contains the literal `_to fill_` placeholder
+ *   - frontmatter.synthesized_at is null/missing
+ *   - deleted_at is null
+ *
+ * Status semantics:
+ *   - 'ok' when zero pending scaffolds (the steady-state once the user's
+ *     brain has caught up; OR when the user runs no dropbox-llm collector).
+ *   - 'ok' with a paste-ready hint when 1+ pending scaffold(s) exist —
+ *     surfaces "what's waiting" without nagging.
+ *
+ * Deliberately never warn or fail: pending scaffolds are normal interim
+ * state. The autopilot picks them up every tick. Doctor's role here is
+ * informational ("here's what's about to happen"), not alarm-raising.
+ */
+export async function checkSynthesizeProjectsHealth(engine: BrainEngine): Promise<Check> {
+  let rows: Array<{ slug: string }>;
+  try {
+    rows = await engine.executeRaw<{ slug: string }>(
+      `
+      SELECT slug
+      FROM pages
+      WHERE deleted_at IS NULL
+        AND (type = 'project' OR slug LIKE 'projects/%')
+        AND compiled_truth LIKE '%_to fill_%'
+        AND (frontmatter->>'synthesized_at') IS NULL
+      ORDER BY slug
+      LIMIT 20
+      `,
+      [],
+    );
+  } catch (e) {
+    // Engine-level errors degrade to skip rather than alarming.
+    return {
+      name: 'synthesize_projects_health',
+      status: 'ok',
+      message: `Skipped (engine probe failed: ${e instanceof Error ? e.message : String(e)})`,
+    };
+  }
+
+  if (rows.length === 0) {
+    return {
+      name: 'synthesize_projects_health',
+      status: 'ok',
+      message:
+        'No project scaffolds need synthesis. Either the autopilot has caught up, or no dropbox-llm scaffolds exist yet.',
+    };
+  }
+
+  // Sample up to 3 slugs in the message; full list available via the CLI.
+  const sample = rows.slice(0, 3).map((r) => r.slug).join(', ');
+  const more = rows.length > 3 ? ` and ${rows.length - 3} more` : '';
+  return {
+    name: 'synthesize_projects_health',
+    status: 'ok',
+    message:
+      `${rows.length} project scaffold(s) pending synthesis (${sample}${more}). ` +
+      `Run \`gbrain synthesize-project\` (or wait for the next autopilot cycle).`,
+    details: {
+      pending_count: rows.length,
+      pending_sample: rows.slice(0, 10).map((r) => r.slug),
+    },
+  };
 }
 
 /**
@@ -4717,6 +4886,16 @@ export async function buildChecks(
     // v0.37.0 brainstorm_health — migration v79, track_retrieval, calibration cold-start.
     progress.heartbeat('brainstorm_health');
     checks.push(await checkBrainstormHealth(engine));
+    // v0.41+ binary_extract_health — gbrain.yml binary_watch section status
+    // + converter (default markitdown) PATH probe. Silent ok-skipped when
+    // the feature isn't opted into; warn with paste-ready install hint when
+    // the configured converter is missing.
+    progress.heartbeat('binary_extract_health');
+    checks.push(await checkBinaryExtractHealth(engine));
+    // v0.41.4.0 synthesize_projects_health — counts project scaffolds that
+    // still need synthesis. Surfaces a paste-ready hint when any exist.
+    progress.heartbeat('synthesize_projects_health');
+    checks.push(await checkSynthesizeProjectsHealth(engine));
     // v0.36.0.0 (A5): ZE embedding key health + schema/config width consistency.
     progress.heartbeat('ze_embedding_health');
     checks.push(await checkZeEmbeddingHealth(engine));

@@ -216,6 +216,8 @@ export const INLINE_TIPS = [
   "`gbrain upgrade` runs post-upgrade + apply-migrations.",
 ];
 
-// Target ~600KB so llms-full.txt fits in ~150k-token contexts with room to spare.
+// Target ~650KB so llms-full.txt fits in ~165k-token contexts with room to spare.
+// (Bumped from 600K in v0.41.3.0 to accommodate the binary_watch architecture
+// additions in CLAUDE.md — the natural growth surface as new core modules ship.)
 // Generator prints a WARN if exceeded; ship with includeInFull=false exclusions.
-export const FULL_SIZE_BUDGET = 600_000;
+export const FULL_SIZE_BUDGET = 650_000;

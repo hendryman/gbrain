@@ -19,6 +19,20 @@ export interface State {
   seen_ids: Record<string, string>;
   folders: Record<string, Folder>;
   folders_refreshed_at: string | null;
+  /**
+   * v0.41.5+ one-shot migration timestamp. When null/undefined, the
+   * collector's next run will migrate any existing staging digests under
+   * `~/.gbrain/integrations/granola/digests/` to `~/brain/meetings/`,
+   * extracting transcripts to `.raw/` sidecars and auto-scaffolding
+   * project pages for non-excluded folders. Once stamped, the migration
+   * never re-runs.
+   *
+   * Old (pre-v0.41.5) state.json files don't have this field; the
+   * collector treats `undefined` and `null` identically as "run the
+   * migration on next invocation." This is intentionally back-compat —
+   * no migration of state.json itself needed.
+   */
+  migrated_to_brain_at?: string | null;
 }
 export class GranolaApiError extends Error {
   constructor(public status: number, public body: string) { super(`Granola API HTTP ${status}: ${body.slice(0, 200)}`); }

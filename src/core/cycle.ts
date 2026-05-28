@@ -55,7 +55,20 @@ import { assertValidSourceId } from './source-id.ts';
 // ─── Types ─────────────────────────────────────────────────────────
 
 export type CyclePhase =
-  | 'lint' | 'backlinks' | 'sync' | 'synthesize' | 'extract' | 'extract_facts'
+  | 'lint' | 'backlinks'
+  // v0.41+ binary_watch wave: universal binary→markdown extractor. Runs
+  // BEFORE sync so freshly-extracted `.md` companions land on disk in
+  // time for sync's git-diff walk to ingest them. Opt-in per brain via
+  // gbrain.yml `binary_watch:` section; no-op when section absent.
+  | 'convert_binaries'
+  | 'sync' | 'synthesize'
+  // v0.41.4.0: synthesize project scaffolds from their `sources/<slug>/_md/*.md`
+  // companions. Walks project pages with `_to fill_` placeholders + no
+  // `synthesized_at` frontmatter; calls Sonnet to fill the page + emit
+  // entity stubs (people/companies named in the sources). Idempotent.
+  // No-op when no scaffolds match.
+  | 'synthesize_projects'
+  | 'extract' | 'extract_facts'
   | 'resolve_symbol_edges'
   | 'patterns' | 'recompute_emotional_weight' | 'consolidate'
   // v0.36.1.0 Hindsight calibration wave:
@@ -83,8 +96,18 @@ export type CyclePhase =
 export const ALL_PHASES: CyclePhase[] = [
   'lint',
   'backlinks',
+  // v0.41+: convert binaries (PDF/DOCX/PPTX/XLSX) under `binary_watch.paths`
+  // into `_md/<binary>.md` companions BEFORE sync walks the git diff.
+  // Sync then ingests the new companions as ordinary markdown pages.
+  // No-op when `gbrain.yml` has no `binary_watch:` section (opt-in).
+  'convert_binaries',
   'sync',
   'synthesize',
+  // v0.41.4.0: project-scaffold synthesis runs AFTER `synthesize` (so any
+  // newly-discovered project pages from the transcript synth land in the
+  // candidate set) and BEFORE `extract` (so extract's link/timeline walk
+  // sees the now-populated bodies + any newly-created entity stubs).
+  'synthesize_projects',
   'extract',
   // v0.32.2 — reconcile DB facts index from the `## Facts` fence on
   // every affected entity page. Runs AFTER extract (link/timeline
@@ -170,6 +193,15 @@ export type PhaseScope = 'source' | 'global' | 'mixed';
 export const PHASE_SCOPE: Record<CyclePhase, PhaseScope> = {
   lint: 'source',
   backlinks: 'source',
+  // v0.41+: convert_binaries walks paths inside the brain repo and writes
+  // `_md/` companions next to discovered binaries. Per-source by nature
+  // (the brain repo IS the source root in single-source brains).
+  convert_binaries: 'source',
+  // v0.41.4.0: project synthesis IS mixed: it reads from per-source
+  // sources/_md/ (per-source naturally) but writes entity stubs to global
+  // people/ + companies/ slugs. Marking 'mixed' until a per-source
+  // people-namespace lands (v0.42+).
+  synthesize_projects: 'mixed',
   sync: 'source',
   synthesize: 'mixed',
   extract: 'source',
@@ -203,6 +235,13 @@ export const PHASE_SCOPE: Record<CyclePhase, PhaseScope> = {
 const NEEDS_LOCK_PHASES: ReadonlySet<CyclePhase> = new Set([
   'lint',
   'backlinks',
+  // v0.41+: writes companion `.md` files into `_md/` subfolders inside the
+  // brain repo + unlinks orphans. Cycle lock prevents two cycles writing
+  // the same companions concurrently.
+  'convert_binaries',
+  // v0.41.4.0: writes synthesized project page bodies + new entity stub
+  // pages via importFromContent (which mutates pages, content_chunks, etc.).
+  'synthesize_projects',
   'sync',
   'synthesize',
   'extract',
@@ -320,6 +359,24 @@ export interface CycleReport {
      * records the specific reason.
      */
     phantoms_skipped_drift: number;
+    /** v0.41+: number of binary→md companion files written this cycle. */
+    binaries_extracted: number;
+    /** v0.41+: number of binaries whose companion was already fresh. */
+    binaries_unchanged: number;
+    /** v0.41+: number of orphan companions removed (binary disappeared). */
+    binary_companions_deleted: number;
+    /** v0.41+: number of binaries the extractor failed to convert. */
+    binary_extract_failures: number;
+    /** v0.41+: number of binaries skipped (oversize, empty_output, etc.). */
+    binary_extract_skipped: number;
+    /** v0.41.4.0: number of project scaffolds Sonnet synthesized this cycle. */
+    projects_synthesized: number;
+    /** v0.41.4.0: number of NEW entity stub pages created (people + companies). */
+    project_entity_stubs_created: number;
+    /** v0.41.4.0: number of entity stubs deduped against existing canonicals. */
+    project_entity_stubs_deduped: number;
+    /** v0.41.4.0: estimated USD cost of the project-synthesis phase this cycle. */
+    project_synthesis_cost_usd: number;
   };
 }
 
@@ -661,6 +718,239 @@ export async function runPhaseBacklinks(brainDir: string, dryRun: boolean): Prom
       status: 'fail',
       duration_ms: 0,
       summary: 'backlinks phase failed',
+      details: {},
+      error: makeErrorFromException(e),
+    };
+  }
+}
+
+/**
+ * v0.41+ binary_watch wave — convert_binaries phase.
+ *
+ * Loads `<brainDir>/gbrain.yml`'s `binary_watch:` section. When present,
+ * walks each configured path and ensures every binary file matching the
+ * `formats:` allow-list has a fresh `.md` companion under its parent's
+ * `_md/` subfolder (default `_md`). Orphan companions whose source binary
+ * disappeared are unlinked in the same pass.
+ *
+ * Status semantics:
+ *   - 'skipped' when no `binary_watch:` section is configured (default).
+ *   - 'ok' when the pass completed with zero failures.
+ *   - 'warn' when at least one binary failed extraction (errors collected,
+ *     never thrown — sync still runs for the rest of the brain).
+ *   - 'fail' when the config is malformed (BinaryWatchConfigError). Other
+ *     phases continue; sync will proceed without the new companions.
+ *
+ * Exported for use by `gbrain extract-binaries --cycle` and for
+ * cycle-legacy-phases tests, mirroring runPhaseLint/runPhaseBacklinks.
+ */
+export async function runPhaseConvertBinaries(
+  brainDir: string,
+  dryRun: boolean,
+): Promise<PhaseResult> {
+  try {
+    const { loadBinaryWatchConfig, BinaryWatchConfigError } = await import('./binary-watch-config.ts');
+    const { syncFolder } = await import('./binary-extract/sync-folder.ts');
+
+    let config;
+    try {
+      config = loadBinaryWatchConfig(brainDir);
+    } catch (e) {
+      if (e instanceof BinaryWatchConfigError) {
+        return {
+          phase: 'convert_binaries',
+          status: 'fail',
+          duration_ms: 0,
+          summary: `binary_watch config invalid: ${e.message}`,
+          details: { error_code: e.code },
+          error: {
+            class: 'BinaryWatchConfigError',
+            code: e.code,
+            message: e.message,
+            hint:
+              'Fix the binary_watch section in gbrain.yml or remove it ' +
+              'to disable the convert_binaries phase.',
+          },
+        };
+      }
+      throw e;
+    }
+
+    if (!config) {
+      return {
+        phase: 'convert_binaries',
+        status: 'skipped',
+        duration_ms: 0,
+        summary: 'no binary_watch section in gbrain.yml (feature opt-in)',
+        details: { reason: 'no_config' },
+      };
+    }
+
+    // dry-run: report counts without writing.
+    if (dryRun) {
+      return {
+        phase: 'convert_binaries',
+        status: 'ok',
+        duration_ms: 0,
+        summary: `dry-run: would walk ${config.paths.length} watched path(s)`,
+        details: {
+          dryRun: true,
+          paths: config.paths,
+          formats: config.formats,
+          converter: config.converter,
+        },
+      };
+    }
+
+    // Walk each configured path. Aggregate totals across all paths.
+    const { join } = await import('path');
+    let scanned = 0;
+    let extracted = 0;
+    let unchanged = 0;
+    let deleted = 0;
+    const skippedAgg: Record<string, number> = {};
+    const failed: { path: string; reason: string }[] = [];
+
+    for (const relPath of config.paths) {
+      const absPath = join(brainDir, relPath);
+      const r = await syncFolder(absPath, config, { repoRoot: brainDir });
+      scanned += r.scanned;
+      extracted += r.extracted;
+      unchanged += r.unchanged;
+      deleted += r.deleted;
+      for (const s of r.skipped) {
+        skippedAgg[s.reason] = (skippedAgg[s.reason] ?? 0) + s.count;
+      }
+      failed.push(...r.failed);
+    }
+
+    const status: PhaseStatus = failed.length > 0 ? 'warn' : 'ok';
+    return {
+      phase: 'convert_binaries',
+      status,
+      duration_ms: 0,
+      summary:
+        extracted > 0 || deleted > 0
+          ? `${extracted} extracted, ${deleted} orphans removed, ${unchanged} unchanged, ${failed.length} failures`
+          : 'no changes (all companions up to date)',
+      details: {
+        scanned,
+        extracted,
+        unchanged,
+        deleted,
+        skipped: skippedAgg,
+        failures: failed.length,
+        // Surface the first few failures for visibility; full list lives in
+        // SyncFolderResult.failed but we don't want to flood the cycle report.
+        sample_failures: failed.slice(0, 5),
+        paths: config.paths,
+        converter: config.converter,
+      },
+    };
+  } catch (e) {
+    return {
+      phase: 'convert_binaries',
+      status: 'fail',
+      duration_ms: 0,
+      summary: 'convert_binaries phase failed',
+      details: {},
+      error: makeErrorFromException(e),
+    };
+  }
+}
+
+/**
+ * v0.41.4.0 — `synthesize_projects` phase wrapper.
+ *
+ * Walks project scaffolds (pages with `_to fill_` placeholders + no
+ * `synthesized_at` frontmatter) and calls Sonnet to populate them via
+ * the source companions left by `convert_binaries`. Also creates entity
+ * stubs for people + companies named in the sources, deduping against
+ * existing canonicals via `resolveEntitySlug`.
+ *
+ * Status semantics:
+ *   - 'skipped' when zero scaffolds need synthesis (the common case once
+ *     the user's brain catches up).
+ *   - 'ok' when all scanned scaffolds either synthesized cleanly OR were
+ *     skipped for a non-error reason (no sources, budget cap hit).
+ *   - 'warn' when at least one scaffold failed (LLM error, JSON parse,
+ *     schema validation). Failures collected per-scaffold; phase keeps
+ *     going for the rest.
+ *   - 'fail' when the orchestrator itself errored (engine unreachable,
+ *     model resolution failed, etc.).
+ *
+ * Exported for `gbrain synthesize-project` CLI re-use AND for the
+ * cycle-legacy-phases test harness.
+ */
+export async function runPhaseSynthesizeProjects(
+  engine: BrainEngine | null,
+  brainDir: string,
+  dryRun: boolean,
+): Promise<PhaseResult> {
+  if (!engine) {
+    return {
+      phase: 'synthesize_projects',
+      status: 'skipped',
+      duration_ms: 0,
+      summary: 'no database connected',
+      details: { reason: 'no_database' },
+    };
+  }
+
+  try {
+    const { runSynthesizeProjectsCore } = await import('./cycle/synthesize-projects.ts');
+    const { totals, perScaffold } = await runSynthesizeProjectsCore(engine, {
+      brainDir,
+      dryRun,
+      // Default budget: 5 USD/cycle. Operators override via `--max-usd` CLI flag or
+      // by setting `models.synthesize_projects.max_usd` in config (v0.42+ wiring).
+      maxUsd: 5,
+    });
+
+    if (totals.scanned === 0) {
+      return {
+        phase: 'synthesize_projects',
+        status: 'skipped',
+        duration_ms: 0,
+        summary: 'no project scaffolds need synthesis',
+        details: { reason: 'no_scaffolds' },
+      };
+    }
+
+    const status: PhaseStatus = totals.failed > 0 ? 'warn' : 'ok';
+    return {
+      phase: 'synthesize_projects',
+      status,
+      duration_ms: 0,
+      summary:
+        totals.synthesized > 0 || totals.stubs_created > 0
+          ? `${totals.synthesized} project page(s) synthesized, ${totals.stubs_created} entity stub(s) created (${totals.stubs_deduped} deduped), ${totals.failed} failure(s); est. cost $${totals.estimated_cost_usd.toFixed(2)}`
+          : `${totals.scanned} scaffold(s) scanned; nothing to do (all skipped or failed)`,
+      details: {
+        scanned: totals.scanned,
+        synthesized: totals.synthesized,
+        skipped: totals.skipped,
+        failed: totals.failed,
+        stubs_created: totals.stubs_created,
+        stubs_deduped: totals.stubs_deduped,
+        input_tokens: totals.input_tokens,
+        output_tokens: totals.output_tokens,
+        estimated_cost_usd: Number(totals.estimated_cost_usd.toFixed(4)),
+        budget_exceeded: totals.budget_exceeded,
+        // Sample failures for visibility — full list in perScaffold but we
+        // don't want to flood the cycle report.
+        sample_failures: perScaffold
+          .filter((r) => r.status === 'failed')
+          .slice(0, 3)
+          .map((r) => ({ slug: r.slug, reason: r.reason })),
+      },
+    };
+  } catch (e) {
+    return {
+      phase: 'synthesize_projects',
+      status: 'fail',
+      duration_ms: 0,
+      summary: 'synthesize_projects phase failed',
       details: {},
       error: makeErrorFromException(e),
     };
@@ -1350,6 +1640,20 @@ export async function runCycle(
       await safeYield(opts.yieldBetweenPhases);
     }
 
+    // ── Phase 2.5: convert_binaries (v0.41+) ────────────────────
+    // Runs BEFORE sync so freshly-extracted .md companions land on disk
+    // in time for sync's git-diff walk to ingest them. No-op when
+    // gbrain.yml has no binary_watch section.
+    if (phases.includes('convert_binaries')) {
+      checkAborted(opts.signal);
+      progress.start('cycle.convert_binaries');
+      const { result, duration_ms } = await timePhase(() => runPhaseConvertBinaries(opts.brainDir, dryRun));
+      result.duration_ms = duration_ms;
+      phaseResults.push(result);
+      progress.finish();
+      await safeYield(opts.yieldBetweenPhases);
+    }
+
     // ── Phase 3: sync ───────────────────────────────────────────
     // Track which slugs sync touched so extract can run incrementally,
     // and which slugs synthesize wrote so recompute_emotional_weight can
@@ -1410,6 +1714,23 @@ export async function runCycle(
         }
         progress.finish();
       }
+      await safeYield(opts.yieldBetweenPhases);
+    }
+
+    // ── Phase 4.5: synthesize_projects (v0.41.4.0) ──────────────
+    // Runs AFTER `synthesize` so any newly-discovered project pages from
+    // the transcript synth land in the candidate set, and BEFORE `extract`
+    // so extract's link/timeline walk sees the now-populated bodies + any
+    // newly-created entity stubs.
+    if (phases.includes('synthesize_projects')) {
+      checkAborted(opts.signal);
+      progress.start('cycle.synthesize_projects');
+      const { result, duration_ms } = await timePhase(() =>
+        runPhaseSynthesizeProjects(engine, opts.brainDir, dryRun),
+      );
+      result.duration_ms = duration_ms;
+      phaseResults.push(result);
+      progress.finish();
       await safeYield(opts.yieldBetweenPhases);
     }
 
@@ -1928,6 +2249,15 @@ function emptyTotals(): CycleReport['totals'] {
     phantoms_redirected: 0,
     phantoms_ambiguous: 0,
     phantoms_skipped_drift: 0,
+    binaries_extracted: 0,
+    binaries_unchanged: 0,
+    binary_companions_deleted: 0,
+    binary_extract_failures: 0,
+    binary_extract_skipped: 0,
+    projects_synthesized: 0,
+    project_entity_stubs_created: 0,
+    project_entity_stubs_deduped: 0,
+    project_synthesis_cost_usd: 0,
   };
 }
 
@@ -1973,6 +2303,26 @@ function extractTotals(phases: PhaseResult[]): CycleReport['totals'] {
       t.phantoms_redirected = Number(p.details.phantoms_redirected ?? 0);
       t.phantoms_ambiguous = Number(p.details.phantoms_ambiguous ?? 0);
       t.phantoms_skipped_drift = Number(p.details.phantoms_skipped_drift ?? 0);
+    } else if (p.phase === 'convert_binaries' && p.details) {
+      // v0.41+: aggregate counts from the convert_binaries phase.
+      // sample_failures is per-phase only; totals are the rolled-up scalars.
+      t.binaries_extracted = Number(p.details.extracted ?? 0);
+      t.binaries_unchanged = Number(p.details.unchanged ?? 0);
+      t.binary_companions_deleted = Number(p.details.deleted ?? 0);
+      t.binary_extract_failures = Number(p.details.failures ?? 0);
+      // skipped is a Record<reason, count> in details; sum it into the scalar.
+      const sk = p.details.skipped;
+      if (sk && typeof sk === 'object') {
+        t.binary_extract_skipped = Object.values(sk as Record<string, number>)
+          .reduce((acc, n) => acc + Number(n ?? 0), 0);
+      }
+    } else if (p.phase === 'synthesize_projects' && p.details) {
+      // v0.41.4.0: project-synthesis counts. Cost is the running total
+      // across all scaffolds processed this cycle.
+      t.projects_synthesized = Number(p.details.synthesized ?? 0);
+      t.project_entity_stubs_created = Number(p.details.stubs_created ?? 0);
+      t.project_entity_stubs_deduped = Number(p.details.stubs_deduped ?? 0);
+      t.project_synthesis_cost_usd = Number(p.details.estimated_cost_usd ?? 0);
     }
   }
   return t;
@@ -1992,6 +2342,8 @@ function deriveStatus(phases: PhaseResult[], totals: CycleReport['totals']): Cyc
     totals.pages_synced > 0 ||
     totals.pages_extracted > 0 ||
     totals.pages_embedded > 0 ||
-    totals.pages_emotional_weight_recomputed > 0;
+    totals.pages_emotional_weight_recomputed > 0 ||
+    totals.binaries_extracted > 0 ||
+    totals.binary_companions_deleted > 0;
   return anyWork ? 'ok' : 'clean';
 }

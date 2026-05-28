@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
-import { mkdirSync, appendFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, appendFileSync, existsSync, unlinkSync } from 'node:fs';
+import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import type { files } from 'dropbox';
 import { loadSecrets, makeClient } from './auth.js';
@@ -11,6 +11,11 @@ import { discoverProjectPaths, discoverLlmFoldersRecursive } from './discover.js
 import { readState, writeState } from './state.js';
 import { DropboxApiError, DropboxResetError } from './types.js';
 import type { FileFingerprint } from './types.js';
+import {
+  projectSlugFromLlmPath,
+  projectDisplayFromLlmPath,
+  writeProjectScaffoldIfMissing,
+} from './scaffold.js';
 
 const DEFAULT_STATE_DIR = join(homedir(), '.gbrain', 'integrations', 'dropbox-llm');
 // Default brain sources output directory where gbrain sync picks up files
@@ -20,29 +25,10 @@ const DEFAULT_BRAIN_DIR = join(homedir(), 'brain');
 // Default Dropbox root to scan when no project paths are declared
 const DEFAULT_DROPBOX_ROOT = '/Projects';
 
-/**
- * Slugify a folder/project name for use as a filesystem directory name.
- * Mirrors the slugify convention from granola-collector.
- */
-function slugify(s: string): string {
-  return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
-}
-
-/**
- * Extract the project slug from a _llm/ folder path.
- * e.g. /projects/after-the-algorithm/_llm → "after-the-algorithm"
- *      /Projects/After The Algorithm/_llm → "after-the-algorithm"
- */
-function projectSlugFromLlmPath(llmPath: string): string {
-  // path_lower looks like /projects/foo/_llm or /projects/foo bar/_llm
-  const parts = llmPath.split('/').filter(Boolean);
-  // Find "_llm" and take the segment before it
-  const llmIdx = parts.findIndex(p => p === '_llm');
-  if (llmIdx > 0) return slugify(parts[llmIdx - 1]);
-  // Fallback: use the second-to-last non-empty segment
-  if (parts.length >= 2) return slugify(parts[parts.length - 2]);
-  return slugify(llmPath);
-}
+// Pure helpers (slugify, projectSlugFromLlmPath, projectDisplayFromLlmPath,
+// writeProjectScaffoldIfMissing) live in `./scaffold.ts` so they can be
+// unit-tested from gbrain's main bun:test infra without pulling in the
+// dropbox runtime dependency.
 
 // ──────────────────────────────────────────────────────────
 // --probe mode
@@ -170,6 +156,8 @@ async function runPoll(opts: {
   let totalProcessed = 0;
   let totalSkipped = 0;
   let totalErrors = 0;
+  let totalDeleted = 0;
+  let totalScaffoldsCreated = 0;
 
   // 3. Sync each _llm/ folder
   for (const folderPath of discovered) {
@@ -203,13 +191,59 @@ async function runPoll(opts: {
     const projectSlug = projectSlugFromLlmPath(folderPath);
     const destDir = join(sourcesDir, projectSlug);
 
-    // 4. Process changed/new file entries
+    // Track the file set so we can scaffold the project page with a
+    // starter source list. Seeded from state.file_fingerprints for files
+    // that pre-date this run (the scaffold link list is "what's on disk
+    // right now," not "what we just changed").
+    const presentFiles = new Set<string>();
+    const expectedPrefix = folderPath.toLowerCase() + '/';
+    for (const fp of Object.values(state.file_fingerprints)) {
+      // Restrict to files belonging to THIS folder.
+      if (fp.path_lower.startsWith(expectedPrefix)) {
+        presentFiles.add(basename(fp.path_lower));
+      }
+    }
+
+    // 4. Process changed/new/deleted entries.
+    // Dropbox's delta cursor returns three tag types: 'file' (add/modify),
+    // 'folder' (ignore), and 'deleted' (file or folder gone). For a fresh
+    // listing (no prior cursor), only 'file' + 'folder' arrive — deletions
+    // there would require a state-vs-listing diff, but that's an edge case
+    // (first run after collector reset) and out of scope for v1.
     for (const entry of syncResult.entries) {
-      if (entry['.tag'] !== 'file') continue;
-      const fileEntry = entry as files.FileMetadataReference;
-      const pathLower = fileEntry.path_lower ?? fileEntry.path_display?.toLowerCase() ?? '';
+      const tag = entry['.tag'];
+      const pathLower = entry.path_lower ?? entry.path_display?.toLowerCase() ?? '';
       if (!pathLower) continue;
 
+      // ── Deletion mirroring (v0.41+) ──
+      if (tag === 'deleted') {
+        // Only act on entries that fall inside this folder (cursor scope).
+        const expectedPrefix = folderPath.toLowerCase() + '/';
+        if (!pathLower.startsWith(expectedPrefix)) continue;
+        // Only act on files we actually downloaded (state fingerprint
+        // exists). Deletions for folders or untracked files are no-ops.
+        if (!state.file_fingerprints[pathLower]) continue;
+
+        const filename = basename(pathLower);
+        const destPath = join(destDir, filename);
+
+        try {
+          if (existsSync(destPath)) {
+            unlinkSync(destPath);
+          }
+          delete state.file_fingerprints[pathLower];
+          presentFiles.delete(filename);
+          totalDeleted++;
+          console.error(`dropbox-llm-collector: deleted local cache for ${pathLower}`);
+        } catch (e) {
+          console.error(`dropbox-llm-collector: unlink error for ${destPath}: ${e instanceof Error ? e.message : String(e)}`);
+          totalErrors++;
+        }
+        continue;
+      }
+
+      if (tag !== 'file') continue;
+      const fileEntry = entry as files.FileMetadataReference;
       const contentHash = fileEntry.content_hash ?? '';
       const serverModified = fileEntry.server_modified ?? '';
       const size = fileEntry.size ?? 0;
@@ -218,6 +252,7 @@ async function runPoll(opts: {
       const prior = state.file_fingerprints[pathLower];
       if (prior && prior.content_hash === contentHash && prior.server_modified === serverModified) {
         totalSkipped++;
+        presentFiles.add(fileEntry.name);
         continue;
       }
 
@@ -243,10 +278,27 @@ async function runPoll(opts: {
           server_modified: serverModified,
           size: bytes > 0 ? bytes : size,
         } satisfies FileFingerprint;
+        presentFiles.add(filename);
         totalProcessed++;
       } catch (e) {
         console.error(`dropbox-llm-collector: download error for ${pathLower}: ${e instanceof Error ? e.message : String(e)}`);
         totalErrors++;
+      }
+    }
+
+    // 4b. Emit project scaffold under <brainDir>/projects/<slug>.md
+    // when missing. Idempotent — user-owned thereafter.
+    if (presentFiles.size > 0) {
+      const displayName = projectDisplayFromLlmPath(folderPath, projectSlug);
+      const result = writeProjectScaffoldIfMissing(
+        brainDir,
+        projectSlug,
+        displayName,
+        Array.from(presentFiles),
+      );
+      if (result === 'created') {
+        totalScaffoldsCreated++;
+        console.error(`dropbox-llm-collector: created project scaffold projects/${projectSlug}.md`);
       }
     }
   }
@@ -262,12 +314,17 @@ async function runPoll(opts: {
     folders: discovered.length,
     processed: totalProcessed,
     skipped: totalSkipped,
+    // v0.41+: deletion mirroring + project scaffold counters. Extraction
+    // counts live in CycleReport.totals (the convert_binaries phase owns
+    // them) so they don't get double-reported here.
+    deleted: totalDeleted,
+    scaffolds_created: totalScaffoldsCreated,
     errors: totalErrors,
   };
   appendFileSync(join(stateDir, 'heartbeat.jsonl'), JSON.stringify(hb) + '\n', 'utf8');
 
   console.error(
-    `dropbox-llm-collector: done folders=${discovered.length} processed=${totalProcessed} skipped=${totalSkipped} errors=${totalErrors}`,
+    `dropbox-llm-collector: done folders=${discovered.length} processed=${totalProcessed} skipped=${totalSkipped} deleted=${totalDeleted} scaffolds=${totalScaffoldsCreated} errors=${totalErrors}`,
   );
 
   return totalErrors > 0 ? 1 : 0;

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
-import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { mkdirSync, existsSync, writeFileSync, renameSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { listNotes, getNote, listFolders } from './api.js';
@@ -8,12 +8,30 @@ import { readState, writeState } from './state.js';
 import { renderDigest } from './digest.js';
 import type { Folder } from './types.js';
 import { GranolaApiError, NoteNotReadyError } from './types.js';
+import { loadPreferences, GranolaPreferencesError } from './preferences.js';
+import { slugify, writeProjectScaffoldIfMissing } from './scaffold.js';
+import {
+  extractTranscriptFile,
+  transcriptCompanionPath,
+  writeTranscriptAtomic,
+} from './transcript.js';
+import { migrateStagingDigests } from './migrate.js';
 
 const DEFAULT_ROOT = join(homedir(), '.gbrain', 'integrations', 'granola');
+const DEFAULT_BRAIN_DIR = join(homedir(), 'brain');
 
-function slugify(s: string): string {
-  return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
-}
+/**
+ * Folder names + slugs that the collector NEVER scaffolds a project page
+ * for. Distinct from user preferences (which are user-facing exclusions
+ * for real granola folders). These are internal sentinels — `_unfiled`
+ * is what the collector substitutes when `note.folder_membership` is
+ * empty; it's not a real folder the user named.
+ *
+ * Both the folder NAME and its slugified form are listed so the guard
+ * fires regardless of whether the collector saw the raw name or the
+ * slug.
+ */
+const SENTINEL_NEVER_SCAFFOLD = new Set(['_unfiled', 'unfiled']);
 
 async function probe(apiKey: string): Promise<number> {
   try {
@@ -26,11 +44,66 @@ async function probe(apiKey: string): Promise<number> {
   }
 }
 
-async function poll(apiKey: string, rootDir: string, since?: string): Promise<number> {
+async function poll(
+  apiKey: string,
+  rootDir: string,
+  brainDir: string,
+  since?: string,
+): Promise<number> {
   mkdirSync(rootDir, { recursive: true });
   const state = readState(rootDir);
-  const effectiveSince = since ?? state.last_created_at_iso ?? new Date(Date.now() - 7 * 86400_000).toISOString();
 
+  // ── v0.41.5+ load preferences ────────────────────────────────────
+  // Writes the default preferences.yaml on first run + parses. Throws
+  // GranolaPreferencesError on malformed input; that's fatal — fix the
+  // file or remove it.
+  let prefs;
+  try {
+    prefs = loadPreferences(rootDir);
+  } catch (e) {
+    if (e instanceof GranolaPreferencesError) {
+      console.error(
+        `FAIL: preferences.yaml invalid (${e.code}): ${e.message}\n` +
+          `Fix or remove ${join(rootDir, 'preferences.yaml')} and re-run.`,
+      );
+      return 2;
+    }
+    throw e;
+  }
+  console.error(
+    `granola-collector: preferences loaded (${prefs.exclude_from_project_scaffold.size} folder(s) excluded from project scaffolding)`,
+  );
+
+  // ── v0.41.5+ one-shot staging migration ──────────────────────────
+  // First-run migration of pre-v0.41.5 digests from
+  // ~/.gbrain/integrations/granola/digests/ to ~/brain/meetings/, including
+  // transcript extraction to .raw/ sidecars and auto-scaffolding project
+  // pages for non-excluded folders. Idempotent via state.migrated_to_brain_at.
+  if (!state.migrated_to_brain_at) {
+    console.error('granola-collector: running one-shot staging migration to ~/brain/meetings/...');
+    const migrationResult = migrateStagingDigests({
+      stagingDir: rootDir,
+      brainDir,
+      excludeFolders: prefs.exclude_from_project_scaffold,
+      state,
+    });
+    if (migrationResult.skipped) {
+      console.error(`granola-collector: migration ${migrationResult.reason}`);
+    } else {
+      console.error(
+        `granola-collector: migration done — walked=${migrationResult.walked} migrated=${migrationResult.migrated} scaffolds=${migrationResult.scaffolds_created} skipped_excluded=${migrationResult.skipped_excluded} skipped_existing=${migrationResult.skipped_existing} failed=${migrationResult.failed.length}`,
+      );
+      for (const f of migrationResult.failed.slice(0, 5)) {
+        console.error(`  ✗ ${f.path}: ${f.reason}`);
+      }
+    }
+    // Persist state immediately so partial-completion crashes don't re-run
+    // already-migrated files.
+    writeState(rootDir, state);
+  }
+
+  const effectiveSince =
+    since ?? state.last_created_at_iso ?? new Date(Date.now() - 7 * 86400_000).toISOString();
   console.error(`granola-collector: polling since ${effectiveSince}`);
 
   // Refresh folders
@@ -47,19 +120,65 @@ async function poll(apiKey: string, rootDir: string, since?: string): Promise<nu
   let newest: string | null = state.last_created_at_iso;
   let processed = 0;
   let skipped = 0;
+  let scaffoldsCreated = 0;
+  let transcriptsWritten = 0;
+
+  // Track scaffolded folders so a single poll run never writes the same
+  // scaffold twice (idempotency at the in-memory level too — the
+  // existsSync check inside writeProjectScaffoldIfMissing is the real
+  // safety; this avoids redundant filesystem hits).
+  const scaffoldedThisRun = new Set<string>();
+
   for (const sum of summaries) {
-    if (state.seen_ids[sum.id]) { skipped++; continue; }
+    if (state.seen_ids[sum.id]) {
+      skipped++;
+      continue;
+    }
     try {
       const note = await getNote(apiKey, sum.id);
-      // Determine folder bucket
+      // Determine folder bucket (raw + slug).
       const folder = note.folder_membership[0]?.name ?? '_unfiled';
       const folderSlug = slugify(folder);
       const date = (note.calendar_event?.scheduled_start_time ?? note.created_at).slice(0, 10);
       const slug = slugify(note.title ?? 'untitled');
-      const digestDir = join(rootDir, 'digests', folderSlug);
-      mkdirSync(digestDir, { recursive: true });
-      const digestPath = join(digestDir, `${date}-${slug}.md`);
-      writeFileSync(digestPath, renderDigest(note, folder), 'utf8');
+      const meetingSlug = `${date}-${slug}`;
+      const excluded = prefs.exclude_from_project_scaffold.has(folder);
+
+      // ── Write the meeting note directly to ~/brain/meetings/ ──
+      const meetingPath = join(brainDir, 'meetings', `${meetingSlug}.md`);
+      if (existsSync(meetingPath)) {
+        // User-edited copy already exists — never overwrite. Mark seen and skip.
+        state.seen_ids[note.id] = new Date().toISOString();
+        if (!newest || note.created_at > newest) newest = note.created_at;
+        skipped++;
+        continue;
+      }
+      mkdirSync(join(brainDir, 'meetings'), { recursive: true });
+      const noteBody = renderDigest(note, folder, meetingSlug, { excluded });
+      const tmpPath = `${meetingPath}.tmp`;
+      writeFileSync(tmpPath, noteBody, 'utf8');
+      renameSync(tmpPath, meetingPath);
+
+      // ── Write transcript companion to .raw/ if present ──
+      const transcriptBody = extractTranscriptFile(note.transcript);
+      if (transcriptBody.length > 0) {
+        const outcome = writeTranscriptAtomic(
+          transcriptCompanionPath(brainDir, meetingSlug),
+          transcriptBody,
+        );
+        if (outcome === 'written') transcriptsWritten += 1;
+      }
+
+      // ── Auto-scaffold project page (once per folder, when not excluded
+      // AND not a sentinel like `_unfiled`) ──
+      const isSentinel =
+        SENTINEL_NEVER_SCAFFOLD.has(folder) || SENTINEL_NEVER_SCAFFOLD.has(folderSlug);
+      if (!excluded && !isSentinel && !scaffoldedThisRun.has(folderSlug)) {
+        const outcome = writeProjectScaffoldIfMissing(brainDir, folderSlug, folder);
+        if (outcome === 'created') scaffoldsCreated += 1;
+        scaffoldedThisRun.add(folderSlug);
+      }
+
       state.seen_ids[note.id] = new Date().toISOString();
       if (!newest || note.created_at > newest) newest = note.created_at;
       processed++;
@@ -74,7 +193,7 @@ async function poll(apiKey: string, rootDir: string, since?: string): Promise<nu
       }
     }
     // Rate-limit pacing
-    if (summaries.length > 20) await new Promise(r => setTimeout(r, 250));
+    if (summaries.length > 20) await new Promise((r) => setTimeout(r, 250));
   }
 
   state.last_created_at_iso = newest;
@@ -88,10 +207,14 @@ async function poll(apiKey: string, rootDir: string, since?: string): Promise<nu
     scanned: summaries.length,
     processed,
     skipped,
+    transcripts_written: transcriptsWritten,
+    scaffolds_created: scaffoldsCreated,
   };
   appendFileSync(join(rootDir, 'heartbeat.jsonl'), JSON.stringify(hb) + '\n', 'utf8');
 
-  console.error(`granola-collector: done processed=${processed} skipped=${skipped}`);
+  console.error(
+    `granola-collector: done processed=${processed} skipped=${skipped} transcripts=${transcriptsWritten} scaffolds=${scaffoldsCreated}`,
+  );
   return 0;
 }
 
@@ -100,9 +223,10 @@ async function main(argv: string[]): Promise<number> {
   program.name('granola-collector').description('Poll Granola API and emit per-folder digests');
   program.option('--probe', 'verify API connectivity and exit', false);
   program.option('--since <iso>', 'override last_created_at_iso for this run');
-  program.option('--root-dir <path>', 'state + digest output dir', DEFAULT_ROOT);
+  program.option('--root-dir <path>', 'state output dir', DEFAULT_ROOT);
+  program.option('--brain-dir <path>', 'brain repo root (writes meetings/ + projects/)', DEFAULT_BRAIN_DIR);
   program.parse(argv);
-  const opts = program.opts<{ probe?: boolean; since?: string; rootDir: string }>();
+  const opts = program.opts<{ probe?: boolean; since?: string; rootDir: string; brainDir: string }>();
 
   const apiKey = process.env.GRANOLA_API_KEY;
   if (!apiKey) {
@@ -111,7 +235,7 @@ async function main(argv: string[]): Promise<number> {
   }
 
   if (opts.probe) return probe(apiKey);
-  return poll(apiKey, opts.rootDir, opts.since);
+  return poll(apiKey, opts.rootDir, opts.brainDir, opts.since);
 }
 
 const code = await main(process.argv);
