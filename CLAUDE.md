@@ -1395,6 +1395,44 @@ idempotency check. If you've been editing manually (merge resolution,
 conflict fix, version bump), the audit is the last line of defense
 before CI yells at you.
 
+## Fork-aware push + PR rules (NEVER push to upstream)
+
+This is a fork of `garrytan/gbrain`. The remotes are:
+
+- `origin` = `hendryman/gbrain` — the user's fork. Safe to push.
+- `upstream` = `garrytan/gbrain` — the original. **NEVER push, NEVER PR
+  against this remote.**
+
+**Hard rules:**
+
+- **NEVER `git push upstream ...`** under any circumstance.
+- **NEVER `gh pr create` against `garrytan/gbrain`.** The GitHub CLI defaults
+  to the UPSTREAM repo when forks exist; always pass `--repo hendryman/gbrain`
+  explicitly so PRs land on the user's own fork. Same for any other tool that
+  might surface upstream as the default PR target.
+- Commits land on the user's fork's branches. `git push origin <branch>` is
+  the canonical pattern.
+- `/ship` and any auto-merge tooling must be configured / verified to target
+  `hendryman/gbrain`, not the upstream. If `/ship` would propose a PR to
+  `garrytan/gbrain`, REFUSE and surface the violation.
+
+Reason: the user maintains a soft fork. They want their work in their own
+repo, not shared as PRs back to the original maintainer.
+
+**Pre-push gate (verbatim):** before any `git push`, confirm the target
+remote is `origin`:
+
+```bash
+git remote get-url $(git rev-parse --abbrev-ref --symbolic-full-name @{push} \
+  2>/dev/null | cut -d/ -f1) 2>/dev/null | grep -q hendryman || {
+  echo "REFUSING: push would go to non-fork remote"; exit 1
+}
+```
+
+If your tooling can't enforce this, run the check manually before each push.
+The damage from a wrong-direction push is permanent — there's no easy "un-PR
+to upstream" once the maintainer sees it.
+
 ## Pre-ship requirements
 
 Before shipping (/ship) or reviewing (/review), always run the full test suite.
