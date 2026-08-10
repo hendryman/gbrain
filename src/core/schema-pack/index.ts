@@ -11,6 +11,7 @@ export {
   type SchemaPackManifest,
   type PackPageType,
   type PackLinkType,
+  type ExtractableSpec,
   SchemaPackManifestSchema,
   SchemaPackManifestError,
   parseSchemaPackManifest,
@@ -43,6 +44,14 @@ export {
   expandClosure,
   computeAliasClosureHash,
 } from './closure.ts';
+
+export {
+  type BorrowedTypes,
+  mergeByKey,
+  mergeUnion,
+  mergePageTypes,
+  mergeInheritedManifest,
+} from './merge.ts';
 
 export {
   type SourceClosureBinding,
@@ -114,7 +123,10 @@ export {
 
 export {
   extractableTypesFromPack,
+  extractableSpecsFromPack,
+  getExtractableSpec,
   isExtractableType,
+  refuseVerifierPathInV042,
 } from './extractable.ts';
 
 export {
@@ -174,6 +186,9 @@ export {
   removeLinkTypeFromPack,
   setExtractableOnType,
   setExpertRoutingOnType,
+  type BatchMutationRequest,
+  type BatchMutationResult,
+  applyMutationsAtomic,
 } from './mutate.ts';
 
 export { invalidateQueryCache } from './query-cache-invalidator.ts';

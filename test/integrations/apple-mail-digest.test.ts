@@ -31,6 +31,7 @@ function mkMessage(over: Partial<NormalizedMessage> = {}): NormalizedMessage {
     account: 'EXAMPLE-ACCOUNT-UUID',
     mailbox_url: 'imap://user@example.com/INBOX',
     mailbox_name: 'INBOX',
+    mailbox_kind: 'inbox',
     subject: 'Test subject',
     snippet: 'Test snippet body',
     from: { address: 'alice-example@example.com', name: 'Alice Example' },

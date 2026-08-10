@@ -26,7 +26,6 @@ decide: merge / fork-patch / revert. Update the entry.
 - `skills/manifest.json`
 - `skills/RESOLVER.md`
 - `skills/skillpack-harvest/SKILL.md`
-- `src/core/postgres-engine.ts`
 - `src/integrations/apple-mail-collector/.gitignore`
 - `src/integrations/apple-mail-collector/package.json`
 - `src/integrations/apple-mail-collector/README.md`
@@ -58,3 +57,19 @@ artifacts under `src/integrations/<sense>/.build/`, `dist/`, `node_modules/`
 and `package-lock.json` files are intentionally EXCLUDED — they're
 regenerable and don't represent meaningful fork divergence. Per-file
 reasons can be back-filled from `git log -- <file>` as needed._
+
+---
+
+## Reverted fork patches (upstream superseded)
+
+- `src/core/postgres-engine.ts` — fork patch of 2026-05-25 added a `'shared-module'`
+  connection style so a secondary engine wouldn't tear down a module singleton it
+  didn't create. Upstream's #1471 fixes the same bug atomically: `db.connect()` now
+  returns whether THIS call created the singleton, so ownership is decided without a
+  pre-connect probe. Fork patch dropped during the v0.44.0.0 merge (2026-08-10).
+
+## Files added by fork reconciliation
+
+- `docs/architecture/KEY_FILES.md` — upstream's new home for the per-file index that
+  used to live in CLAUDE.md. The fork's 13 v0.41.3.0–v0.41.5.0 entries were relocated
+  here during the v0.44.0.0 merge (2026-08-10).

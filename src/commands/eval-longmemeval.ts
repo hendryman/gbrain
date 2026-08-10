@@ -33,6 +33,7 @@ import {
   type AliasMap,
 } from '../eval/longmemeval/extract.ts';
 import { extractCandidateEntities } from '../core/think/entity-extract.ts';
+import { splitProviderModelId } from '../core/model-id.ts';
 import { resolveEntitySlugWithSource, type ResolutionSource } from '../core/entities/resolve.ts';
 import { formatTrajectoryBlock } from '../core/trajectory-format.ts';
 
@@ -377,6 +378,21 @@ export interface RunOpts {
    * a tier-utility model via resolveModel.
    */
   extractorModel?: string;
+  /**
+   * v0.41.10 — inject a pre-built benchmark brain instead of creating
+   * one inside this call. Production callers (the gbrain CLI) leave this
+   * undefined and pay the PGLite cold-create cost (~1-3s) per invocation.
+   * Tests that loop runEvalLongMemEval many times can create one brain
+   * via createBenchmarkBrain() in beforeAll() and pass it on every call
+   * to amortize the cold-create across the whole file. When set,
+   * runEvalLongMemEval will reset the engine's tables but NOT disconnect
+   * it on exit (the caller owns lifecycle).
+   *
+   * The fully-loaded contract: engine MUST be the result of
+   * createBenchmarkBrain() (in-memory PGLite, schema initialized). Passing
+   * a production engine with real data would clobber it via resetTables.
+   */
+  engine?: PGLiteEngine;
 }
 
 export async function runEvalLongMemEval(args: string[], runOpts: RunOpts = {}): Promise<void> {
@@ -454,14 +470,22 @@ export async function runEvalLongMemEval(args: string[], runOpts: RunOpts = {}):
   });
 
   // Wrap Anthropic SDK so its `.messages.create` shape matches ThinkLLMClient.
-  // Same pattern as src/core/think/index.ts:247-249.
+  // Same pattern as src/core/think/index.ts:247-249 — EXCEPT think's default
+  // client routes through the gateway, which parses `provider:model` recipe
+  // ids. This eval's client is a raw SDK by design (hermetic, no gateway
+  // dependency), and resolveModel returns RECIPE ids (`anthropic:claude-…`);
+  // passing one through unstripped 404s every answer/extractor call, which
+  // surfaces downstream as all-upstream_error batches in the nightly probe.
+  const toSdkModel = (m: string): string => splitProviderModelId(m).model || m;
   const realClient = new Anthropic();
   const client: ThinkLLMClient = runOpts.client ?? {
-    create: (params, callOpts) => realClient.messages.create(params, callOpts),
+    create: (params, callOpts) =>
+      realClient.messages.create({ ...params, model: toSdkModel(params.model) }, callOpts),
   };
   // v0.40.2.0 — separate extractor client (defaults to same SDK).
   const extractorClient: ThinkLLMClient = runOpts.extractorClient ?? {
-    create: (params, callOpts) => realClient.messages.create(params, callOpts),
+    create: (params, callOpts) =>
+      realClient.messages.create({ ...params, model: toSdkModel(params.model) }, callOpts),
   };
   const trajectoryEnabled = !opts.noTrajectory;
   const extractorModel = trajectoryEnabled
@@ -494,7 +518,14 @@ export async function runEvalLongMemEval(args: string[], runOpts: RunOpts = {}):
   let runStart = Date.now();
   let errorCount = 0;
 
-  await withBenchmarkBrain(async (engine) => {
+  // v0.41.10 engine-sharing seam: when a caller-owned engine is provided
+  // (tests using beforeAll/afterAll to amortize PGLite cold-create across
+  // dozens of runEvalLongMemEval calls), skip the withBenchmarkBrain
+  // wrapper. Production callers (CLI) leave runOpts.engine unset and pay
+  // the cold-create cost once per CLI invocation as before. runOneQuestion
+  // already calls resetTables() as its first line so the prior caller's
+  // pages are cleared on the first question of this run.
+  const work = async (engine: PGLiteEngine): Promise<void> => {
     // v0.32.3 search-lite: thread --mode into the in-memory brain's config.
     // resetTables preserves `config` between questions, so this fires once
     // for the run. hybridSearch resolves it through the standard chain.
@@ -532,7 +563,16 @@ export async function runEvalLongMemEval(args: string[], runOpts: RunOpts = {}):
         process.stderr.write(`[longmemeval] ${q.question_id} ${Date.now() - qStart}ms\n`);
       }
     }
-  });
+  };
+
+  if (runOpts.engine) {
+    // Caller owns engine lifecycle (typically a test beforeAll/afterAll).
+    // Do NOT disconnect on exit.
+    await work(runOpts.engine);
+  } else {
+    // Production / CLI path: fresh engine per invocation, disconnect on exit.
+    await withBenchmarkBrain(work);
+  }
 
   progress.finish();
   emitter.close();
@@ -720,6 +760,11 @@ async function runOneQuestion(
     // v0.40.1.0 (Track D / T2) — copy question_type into the row so the
     // by_type_summary can be rebuilt from the file on resume runs.
     question_type: q.question_type,
+    // Gold answer for downstream consumers that verify correctness (the
+    // cross-modal --batch judge folds it into the task; evaluate_qa.py
+    // ignores unknown fields). Without it a judge can't validate a terse
+    // factual hypothesis against a haystack it never saw.
+    ...(q.answer !== undefined ? { answer: q.answer } : {}),
     hypothesis,
     retrieved_session_ids: retrievedSessionIds,
     ...(recallHit !== undefined ? { recall_hit: recallHit } : {}),

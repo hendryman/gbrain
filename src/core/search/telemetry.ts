@@ -2,8 +2,17 @@
  * v0.32.3 search-lite telemetry rollup writer.
  *
  * Architecture decision (D2 in the plan, [CDX-19]): per-process in-memory
- * bucket, flushed periodically (60s OR 100 calls, whichever first) AND on
- * process exit via beforeExit/SIGINT/SIGTERM with a 2-second timeout cap.
+ * bucket, flushed on a best-effort basis (60s timer, or FLUSH_THRESHOLD_CALLS
+ * records — the latter is a trigger, not a guarantee: a threshold-crossing
+ * record that arrives while a flush is in flight coalesces onto it and does
+ * not drain the new bucket, so a buffer can exceed the threshold). There is
+ * deliberately NO flush on process exit — `ensureExitHook` below documents why
+ * the beforeExit/SIGINT/SIGTERM drain was removed. Consequence: anything still
+ * buffered when the process exits is lost, and so is a snapshot handed to an
+ * in-flight `flush()` that has not committed yet (`flush` clears `buckets`
+ * before awaiting the write). Long-running processes (HTTP MCP server,
+ * autopilot, jobs work) are covered by the timer; a short-lived CLI invocation
+ * usually exits before either trigger fires, so its calls are simply dropped.
  * The search hot path NEVER waits on this write — `record()` is sync and
  * the flush is fire-and-forget.
  *
@@ -19,8 +28,10 @@
  * Per-process bucketing means stdio MCP, HTTP MCP, and CLI processes each
  * maintain their own buffers. Stats are directional, not exact — acceptable
  * because the consumer is the operator (or an agent running `gbrain search
- * tune`), not a financial ledger. The "lose last bucket on hard crash"
- * downside is documented in the methodology doc.
+ * tune`), not a financial ledger. Note the loss is not limited to hard
+ * crashes: with no exit drain, an ordinary exit loses whatever has not been
+ * committed. Weigh that when reading counts from a process class that exits
+ * often.
  */
 
 import type { BrainEngine } from '../engine.ts';
@@ -36,16 +47,28 @@ interface Bucket {
   sum_budget_dropped: number;
   cache_hit: number;
   cache_miss: number;
+  // T7 — rank-1 base_score drift signal (aggregate, NOT per-query rows, D10).
+  // sum/count derive the mean; 3 coarse buckets give a distribution shape.
+  sum_rank1_score: number;
+  count_rank1: number;
+  rank1_lt_solid: number;  // base_score < 0.6
+  rank1_solid: number;     // 0.6 <= base_score < 0.85
+  rank1_high: number;      // base_score >= 0.85
 }
+
+// T7 — coarse rank-1 score bands (mirror evidence.ts SOLID/HIGH floors).
+const RANK1_SOLID_FLOOR = 0.6;
+const RANK1_HIGH_FLOOR = 0.85;
 
 const FLUSH_INTERVAL_MS = 60_000;
 const FLUSH_THRESHOLD_CALLS = 100;
 
 /**
  * Per-process telemetry singleton. Each gbrain process (CLI, stdio MCP,
- * HTTP MCP) gets one instance. The flush timer and exit hooks are
- * installed lazily on the first `record()` call so importing this module
- * has no side effects.
+ * HTTP MCP) gets one instance. The flush timer is installed lazily by the
+ * first `setEngine()` call, not by `record()`, so importing this module has
+ * no side effects and a caller can wire an engine without recording. No exit
+ * hooks are installed — see `ensureExitHook`.
  */
 class TelemetryWriter {
   private buckets = new Map<string, Bucket>();
@@ -69,7 +92,7 @@ class TelemetryWriter {
    * immediately after bumping the in-memory bucket. Flush is async +
    * fire-and-forget.
    */
-  record(meta: HybridSearchMeta, opts: { results_count: number; tokens_estimate?: number } = { results_count: 0 }): void {
+  record(meta: HybridSearchMeta, opts: { results_count: number; tokens_estimate?: number; rank1_score?: number } = { results_count: 0 }): void {
     const date = nowDate();
     const mode = meta.mode ?? 'unset';
     const intent = meta.intent ?? 'unset';
@@ -87,6 +110,11 @@ class TelemetryWriter {
         sum_budget_dropped: 0,
         cache_hit: 0,
         cache_miss: 0,
+        sum_rank1_score: 0,
+        count_rank1: 0,
+        rank1_lt_solid: 0,
+        rank1_solid: 0,
+        rank1_high: 0,
       };
       this.buckets.set(key, b);
     }
@@ -97,6 +125,16 @@ class TelemetryWriter {
     b.sum_budget_dropped += Math.max(0, Math.floor(meta.token_budget?.dropped ?? 0));
     if (meta.cache?.status === 'hit') b.cache_hit += 1;
     if (meta.cache?.status === 'miss') b.cache_miss += 1;
+    // T7 — rank-1 base_score drift signal. Only counts queries that returned
+    // a result (rank1_score present + finite).
+    if (typeof opts.rank1_score === 'number' && Number.isFinite(opts.rank1_score)) {
+      const s = opts.rank1_score;
+      b.sum_rank1_score += s;
+      b.count_rank1 += 1;
+      if (s < RANK1_SOLID_FLOOR) b.rank1_lt_solid += 1;
+      else if (s < RANK1_HIGH_FLOOR) b.rank1_solid += 1;
+      else b.rank1_high += 1;
+    }
 
     this.pendingCount += 1;
     if (this.pendingCount >= FLUSH_THRESHOLD_CALLS) {
@@ -106,9 +144,12 @@ class TelemetryWriter {
 
   /**
    * Drain the bucket map to the database. Idempotent; concurrent flushes
-   * are coalesced via flushInFlight. The bucket map is swapped atomically
-   * before the SQL write so new `record()` calls during flush land in a
-   * fresh map.
+   * are coalesced via flushInFlight — a caller arriving mid-flush awaits the
+   * running write and does NOT get its own drain, so whatever it buffered
+   * waits for the next trigger. The bucket map is swapped atomically before
+   * the SQL write so new `record()` calls during flush land in a fresh map;
+   * that swap is also why an uncommitted snapshot is unrecoverable if the
+   * process exits mid-write.
    */
   async flush(): Promise<void> {
     if (this.flushInFlight) return this.flushInFlight;
@@ -129,8 +170,9 @@ class TelemetryWriter {
           try {
             await engine.executeRaw(
               `INSERT INTO search_telemetry
-                 (date, mode, intent, count, sum_results, sum_tokens, sum_budget_dropped, cache_hit, cache_miss, first_seen, last_seen)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now(), now())
+                 (date, mode, intent, count, sum_results, sum_tokens, sum_budget_dropped, cache_hit, cache_miss,
+                  sum_rank1_score, count_rank1, rank1_lt_solid, rank1_solid, rank1_high, first_seen, last_seen)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, now(), now())
                ON CONFLICT (date, mode, intent) DO UPDATE SET
                  count = search_telemetry.count + EXCLUDED.count,
                  sum_results = search_telemetry.sum_results + EXCLUDED.sum_results,
@@ -138,8 +180,14 @@ class TelemetryWriter {
                  sum_budget_dropped = search_telemetry.sum_budget_dropped + EXCLUDED.sum_budget_dropped,
                  cache_hit = search_telemetry.cache_hit + EXCLUDED.cache_hit,
                  cache_miss = search_telemetry.cache_miss + EXCLUDED.cache_miss,
+                 sum_rank1_score = search_telemetry.sum_rank1_score + EXCLUDED.sum_rank1_score,
+                 count_rank1 = search_telemetry.count_rank1 + EXCLUDED.count_rank1,
+                 rank1_lt_solid = search_telemetry.rank1_lt_solid + EXCLUDED.rank1_lt_solid,
+                 rank1_solid = search_telemetry.rank1_solid + EXCLUDED.rank1_solid,
+                 rank1_high = search_telemetry.rank1_high + EXCLUDED.rank1_high,
                  last_seen = now()`,
-              [b.date, b.mode, b.intent, b.count, b.sum_results, b.sum_tokens, b.sum_budget_dropped, b.cache_hit, b.cache_miss],
+              [b.date, b.mode, b.intent, b.count, b.sum_results, b.sum_tokens, b.sum_budget_dropped, b.cache_hit, b.cache_miss,
+               b.sum_rank1_score, b.count_rank1, b.rank1_lt_solid, b.rank1_solid, b.rank1_high],
             );
           } catch {
             // swallow — telemetry write must never break the hot path.
@@ -153,7 +201,11 @@ class TelemetryWriter {
     return this.flushInFlight;
   }
 
-  /** Stop the timer and uninstall exit hooks. Called from tests / shutdown. */
+  /**
+   * Stop the timer and drop the buffer. Test-only in practice: the sole
+   * caller is `_resetTelemetryWriterForTest`. Nothing in production shuts
+   * the writer down — processes exit and the buffer goes with them.
+   */
   stop(): void {
     if (this.timer) {
       clearInterval(this.timer);
@@ -207,9 +259,9 @@ class TelemetryWriter {
     // exit immediately, not block on a DB write that may never complete.
   }
 
-  // Test-only: previously inspected by tests. Retained as a no-op so the
-  // test harness's _resetTelemetryWriterForTest doesn't need to know about
-  // the exit-hook decision.
+  // Test-only, and currently unreferenced: no test calls it and
+  // `_resetTelemetryWriterForTest` uses `stop()`. Despite the name it is not
+  // a no-op and is not wired to any exit path — it just forces a flush.
   flushOnExitForTest(): Promise<void> {
     return this.flush().catch(() => { /* swallow */ });
   }
@@ -230,7 +282,7 @@ export function getTelemetryWriter(): TelemetryWriter {
 export function recordSearchTelemetry(
   engine: BrainEngine,
   meta: HybridSearchMeta,
-  opts: { results_count: number; tokens_estimate?: number } = { results_count: 0 },
+  opts: { results_count: number; tokens_estimate?: number; rank1_score?: number } = { results_count: 0 },
 ): void {
   try {
     const w = getTelemetryWriter();
@@ -258,6 +310,11 @@ export interface StatsWindow {
   window_days: number;
   oldest_seen?: string;
   newest_seen?: string;
+  // T7 — rank-1 base_score drift signal. avg_rank1_score is the headline the
+  // doctor/operator watches for downward drift; the 3 buckets give shape.
+  avg_rank1_score: number | null; // null when no rank-1 samples
+  rank1_count: number;
+  rank1_distribution: { lt_solid: number; solid: number; high: number };
 }
 
 export async function readSearchStats(
@@ -277,6 +334,11 @@ export async function readSearchStats(
       sum_budget_dropped: number;
       cache_hit: number;
       cache_miss: number;
+      sum_rank1_score: number;
+      count_rank1: number;
+      rank1_lt_solid: number;
+      rank1_solid: number;
+      rank1_high: number;
       first_seen: string;
       last_seen: string;
     }>(
@@ -287,6 +349,11 @@ export async function readSearchStats(
               SUM(sum_budget_dropped)::int AS sum_budget_dropped,
               SUM(cache_hit)::int         AS cache_hit,
               SUM(cache_miss)::int        AS cache_miss,
+              COALESCE(SUM(sum_rank1_score), 0)::float8 AS sum_rank1_score,
+              COALESCE(SUM(count_rank1), 0)::int        AS count_rank1,
+              COALESCE(SUM(rank1_lt_solid), 0)::int     AS rank1_lt_solid,
+              COALESCE(SUM(rank1_solid), 0)::int        AS rank1_solid,
+              COALESCE(SUM(rank1_high), 0)::int         AS rank1_high,
               MIN(first_seen)::text       AS first_seen,
               MAX(last_seen)::text        AS last_seen
        FROM search_telemetry
@@ -305,6 +372,11 @@ export async function readSearchStats(
     const mode_distribution: Record<string, number> = {};
     let oldest_seen: string | undefined;
     let newest_seen: string | undefined;
+    let sum_rank1 = 0;
+    let count_rank1 = 0;
+    let r1_lt = 0;
+    let r1_solid = 0;
+    let r1_high = 0;
 
     for (const r of rows) {
       total_calls += r.count;
@@ -313,6 +385,11 @@ export async function readSearchStats(
       total_results += r.sum_results;
       total_tokens += r.sum_tokens;
       total_budget_dropped += r.sum_budget_dropped;
+      sum_rank1 += r.sum_rank1_score;
+      count_rank1 += r.count_rank1;
+      r1_lt += r.rank1_lt_solid;
+      r1_solid += r.rank1_solid;
+      r1_high += r.rank1_high;
       intent_distribution[r.intent] = (intent_distribution[r.intent] ?? 0) + r.count;
       mode_distribution[r.mode] = (mode_distribution[r.mode] ?? 0) + r.count;
       if (r.first_seen && (!oldest_seen || r.first_seen < oldest_seen)) oldest_seen = r.first_seen;
@@ -333,6 +410,9 @@ export async function readSearchStats(
       window_days: days,
       oldest_seen,
       newest_seen,
+      avg_rank1_score: count_rank1 > 0 ? sum_rank1 / count_rank1 : null,
+      rank1_count: count_rank1,
+      rank1_distribution: { lt_solid: r1_lt, solid: r1_solid, high: r1_high },
     };
   } catch {
     // Table missing or query failed — return empty stats rather than throw.
@@ -347,6 +427,9 @@ export async function readSearchStats(
       intent_distribution: {},
       mode_distribution: {},
       window_days: days,
+      avg_rank1_score: null,
+      rank1_count: 0,
+      rank1_distribution: { lt_solid: 0, solid: 0, high: 0 },
     };
   }
 }

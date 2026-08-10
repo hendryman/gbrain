@@ -32,7 +32,9 @@ import { mkdirSync, appendFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { gbrainPath } from '../config.ts';
 import { ANTHROPIC_PRICING, type ModelPricing } from '../anthropic-pricing.ts';
+import { canonicalLookup } from '../model-pricing.ts';
 import { EMBEDDING_PRICING, lookupEmbeddingPrice } from '../embedding-pricing.ts';
+import { splitProviderModelId } from '../model-id.ts';
 import { isoWeekFilename, resolveAuditDir } from '../audit-week-file.ts';
 
 export type BudgetKind = 'chat' | 'embed' | 'rerank';
@@ -124,16 +126,75 @@ function defaultAuditPath(): string {
 }
 
 /**
+ * Provider id prefixes that always price at $0 for the rerank kind
+ * (electricity, not API tokens). Centralized here so `--max-cost` callers
+ * don't hard-fail TX2 when a local rerank provider is configured. Matched
+ * against the provider half of the `provider:model` string. Extend this set
+ * when adding new local-inference rerank recipes.
+ */
+const FREE_LOCAL_RERANK_PROVIDERS: ReadonlySet<string> = new Set([
+  'llama-server-reranker',
+]);
+
+/**
+ * Provider id prefixes whose embeddings run on local inference (electricity,
+ * not API tokens) and so price at $0. Without this, a `--max-cost`-bounded
+ * embed/reindex job configured for a local provider TX2 hard-fails because
+ * lookupEmbeddingPrice has no entry for them. Matched against the provider
+ * half of the `provider:model` string.
+ *
+ * 'lmstudio' is intentionally excluded — no lmstudio recipe is registered, so
+ * `lmstudio:` model strings never resolve (the env mapping in cli.ts is
+ * pre-existing dead plumbing). 'litellm' is excluded too — a LiteLLM proxy can
+ * front a paid provider, so pricing-unknown is the honest state there.
+ *
+ * Sibling to FREE_LOCAL_RERANK_PROVIDERS; v0.41+ TODO unifies them via
+ * recipe-cost-driven resolution.
+ */
+const FREE_LOCAL_EMBED_PROVIDERS: ReadonlySet<string> = new Set([
+  'ollama',
+  'llama-server',
+]);
+
+/**
+ * Chat sibling of FREE_LOCAL_EMBED_PROVIDERS / FREE_LOCAL_RERANK_PROVIDERS.
+ *
+ * Local inference costs electricity, not tokens, so these providers price at
+ * $0 rather than TX2 hard-failing. Without this a caller that sets ANY cost cap
+ * cannot use a local chat model at all: CANONICAL_PRICING has no `ollama:*`
+ * keys, so `reserve()` throws no_pricing before the first call and every work
+ * item is skipped with `budget_exhausted: true` at $0 spent.
+ *
+ * That is not theoretical — `cycle.extract_atoms` always constructs its tracker
+ * with `maxCostUsd` (config only accepts `n > 0`, so the cap can't be unset),
+ * which made `models.dream.extract_atoms: ollama:*` silently extract nothing.
+ *
+ * `litellm` is excluded on purpose, matching the embed set: a LiteLLM proxy can
+ * front a paid provider, so pricing-unknown is the honest state there.
+ */
+const FREE_LOCAL_CHAT_PROVIDERS: ReadonlySet<string> = new Set([
+  'ollama',
+  'llama-server',
+]);
+
+/**
  * Look up `modelId` in the chat or embedding pricing maps. Returns a
  * per-1M-token price tuple, or null when unknown.
  *
  * Strategy:
  *   - Chat: try the bare model id in ANTHROPIC_PRICING first (legacy keys
  *     are bare claude-* ids). Fall back to the provider-prefixed key.
- *   - Embed: lookupEmbeddingPrice already handles the provider:model form,
- *     defaulting to openai when the colon is missing.
- *   - Rerank: not priced today — treat as a chat call with no output cost
- *     when caller passes ANTHROPIC_PRICING-shaped id, else unknown.
+ *   - Embed: lookupEmbeddingPrice handles the provider:model form; on a miss,
+ *     local-inference providers (FREE_LOCAL_EMBED_PROVIDERS) price at $0 so
+ *     `--max-cost` callers don't hard-fail.
+ *   - Rerank: try ANTHROPIC_PRICING (legacy path for any Claude-priced
+ *     rerank); else try lookupEmbeddingPrice — paid rerank providers (e.g.
+ *     ZeroEntropy's zerank-2) share the same provider:model-keyed,
+ *     $/1M-token table as their embedding siblings, so it's reused here
+ *     rather than duplicated into a third table; else if the provider half
+ *     is in FREE_LOCAL_RERANK_PROVIDERS, return zero pricing so `--max-cost`
+ *     callers don't TX2 hard-fail on local inference recipes (electricity,
+ *     not tokens); else unknown.
  */
 function lookupPricing(modelId: string, kind: BudgetKind): ModelPricing | null {
   if (kind === 'embed') {
@@ -141,17 +202,63 @@ function lookupPricing(modelId: string, kind: BudgetKind): ModelPricing | null {
     if (hit.kind === 'known') {
       return { input: hit.pricePerMTok, output: 0 };
     }
+    // v0.40.x: local-inference embed providers cost electricity, not tokens.
+    if (hit.kind === 'unknown' && FREE_LOCAL_EMBED_PROVIDERS.has(hit.provider)) {
+      return { input: 0, output: 0 };
+    }
     return null;
   }
-  // chat or rerank: try bare key first, then provider:model
+  // chat or rerank: try bare key first, then provider:model or provider/model.
+  // v0.41.21.0: route through splitProviderModelId so slash-prefixed ids
+  // (the form `--judge-model` and OpenRouter recipes emit) hit the pricing
+  // table. Pre-fix, slash-form silently no_pricing-failed `--max-cost` on
+  // brainstorm/lsd.
   const bare = ANTHROPIC_PRICING[modelId];
   if (bare) return bare;
-  const [, modelTail] = modelId.includes(':') ? modelId.split(':', 2) : [null, modelId];
+  const { provider: providerId, model: modelTail } = splitProviderModelId(modelId);
   if (modelTail) {
     const tailHit = ANTHROPIC_PRICING[modelTail];
     if (tailHit) return tailHit;
   }
+  // Paid rerank providers (e.g. ZeroEntropy's zerank-2) aren't Claude-priced,
+  // so they miss the ANTHROPIC_PRICING checks above. Reuse the embedding
+  // pricing table (issue #3223) — same provider:model key shape, same
+  // $/1M-token unit — instead of hand-copying a third pricing surface.
+  if (kind === 'rerank') {
+    const hit = lookupEmbeddingPrice(modelId);
+    if (hit.kind === 'known') return { input: hit.pricePerMTok, output: 0 };
+  }
+  // v0.40.6.1: zero-price local-inference rerank providers so the budget
+  // tracker's TX2 hard-fail doesn't trip on `llama-server-reranker:<model>`
+  // under `--max-cost`. Only the rerank kind — chat/embed already have
+  // their own provider-specific pricing surfaces.
+  if (kind === 'rerank' && providerId && FREE_LOCAL_RERANK_PROVIDERS.has(providerId)) {
+    return { input: 0, output: 0 };
+  }
+  // Fall back to the full canonical pricing table so non-Anthropic chat
+  // models with a known price (openai:*, google:*, deepseek:*) resolve under
+  // --max-cost instead of TX2 no_pricing hard-failing at $0. ANTHROPIC_PRICING
+  // above is only the bare-keyed Claude view.
+  const canon = canonicalLookup(modelId);
+  if (canon) return canon;
+  // Local-inference chat providers cost electricity, not tokens. Checked AFTER
+  // the canonical table so an explicitly-priced local entry, should one ever be
+  // added, still wins over the blanket zero.
+  if (kind === 'chat' && providerId && FREE_LOCAL_CHAT_PROVIDERS.has(providerId)) {
+    return { input: 0, output: 0 };
+  }
   return null;
+}
+
+/**
+ * True when the budget tracker can price this model, i.e. when setting a cost
+ * cap is meaningful. Callers that apply a *default* cap (rather than one the
+ * user asked for) should skip the cap when this returns false — otherwise
+ * `reserve()` hard-fails with BudgetExhausted(reason:'no_pricing') and the
+ * caller silently does no work.
+ */
+export function isModelPriceable(modelId: string, kind: BudgetKind): boolean {
+  return lookupPricing(modelId, kind) !== null;
 }
 
 function costForUsage(modelId: string, inputTokens: number, outputTokens: number, kind: BudgetKind): number | null {
@@ -176,6 +283,16 @@ export class BudgetTracker {
   /** Public read access. */
   get totalSpent(): number {
     return this.cumulativeUsd;
+  }
+
+  /**
+   * The configured cost ceiling (USD), or undefined when uncapped. Read-only.
+   * Lets callers detect a post-hoc overage when a final-call BudgetExhausted is
+   * swallowed by the gateway ("surfaced via next reserve") and there is no next
+   * reserve — `totalSpent > cap` with no throw. See enrich's runEnrichCore.
+   */
+  get cap(): number | undefined {
+    return this.opts.maxCostUsd;
   }
 
   /**

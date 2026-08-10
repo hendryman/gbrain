@@ -8,9 +8,18 @@ description: |
   judgment-heavy genericization (scrub real names, generalize triggers,
   lift fork-specific conventions to references).
 triggers:
+  - "harvest this skill"
+  - "harvest my skill"
+  - "publish this skill to gbrain"
+  - "lift this skill"
+  - "share this skill"
+  - "promote this skill"
+  - "promote my skill"
+  - "skill upstream"
+  - "into the gbrain core"
+  - "gbrain bundle"
   - "harvest this skill into gbrain"
   - "harvest my skill into gbrain"
-  - "publish this skill to gbrain"
   - "publish my fork-only"
   - "lift this skill upstream"
   - "lift this skill back into gbrain"
@@ -268,4 +277,5 @@ editorial pass.
   (e.g. `src/commands/<slug>.ts` if the host SKILL.md declares it
   in frontmatter)
 - gbrain's `openclaw.plugin.json` — adds the slug to `skills:`
-  array, sorted alphabetically
+  array, sorted alphabetically, without removing OpenClaw-native plugin fields
+  like `id`, `configSchema`, or `contracts`
