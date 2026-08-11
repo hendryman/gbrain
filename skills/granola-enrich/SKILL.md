@@ -31,6 +31,19 @@ writes_to: [people/, companies/, meetings/, projects/]
 > **Filing rule:** Read `skills/_brain-filing-rules.md` before creating any new page.
 > **Convention:** See `skills/conventions/brain-first.md` for the lookup chain.
 
+## Contract
+
+This skill guarantees:
+- Every digest processed produces exactly one meeting page at
+  `meetings/YYYY-MM-DD-<slug>.md`, cross-linked to each attendee page it touched.
+- Attendee lookup is brain-first (search → query → get_page) before any page is created.
+- New people pages are created ONLY for notable attendees (3+ meetings). One-off
+  attendees are recorded on the meeting page instead of getting their own stub.
+- Every timeline entry cites its origin: `[Source: Granola, {web_url}]`.
+- The transcript stays out of the meeting page body — it belongs in the `.raw/`
+  sidecar, which gbrain's `pruneDir` rule keeps out of the search index.
+- Digests in the draft-target folder are enriched but never drafted from (Phase 4).
+
 ## Inputs
 
 `~/.gbrain/integrations/granola/digests/<folder>/YYYY-MM-DD-<slug>.md`
@@ -79,6 +92,28 @@ on disk under ~/.gbrain/integrations/granola/digests/.
 ```bash
 gbrain sync --no-pull --no-embed
 ```
+
+## Output Format
+
+Report: "Granola enriched: {N} meeting(s) — {N} people updated, {N} project(s) updated,
+{N} stub(s) created, {N} action item(s) captured."
+
+Name any digest left for the drafter skill, and any digest whose `folders` matched no
+known project, so the user can route it manually.
+
+## Anti-Patterns
+
+- Pasting the verbatim transcript into the meeting page body — it swamps search with
+  half-coherent spoken-word phrasing, which is exactly what the `.raw/` sidecar exists
+  to prevent
+- Creating a person page for every attendee on a large invite; hold to the 3+ rule
+- Writing a timeline entry without its `[Source: Granola, {web_url}]` citation
+- Re-processing a digest that already has a meeting page — check first, or every re-run
+  duplicates both the page and the attendees' timelines
+- Drafting email from a digest in the draft-target folder; that is the drafter skill's
+  job and doing it here produces two competing drafts
+- Inventing action items the transcript does not support
+- Skipping the closing `gbrain sync`, which leaves every edit invisible to search
 
 ## What this skill does NOT do
 

@@ -109,6 +109,10 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'stub_guard_24h',
   'sync_failures',
   'sync_freshness',
+  // hendryman fork patch (2026-08-11): counts project scaffolds still awaiting
+  // synthesis (SQL over pages). Data-completeness signal, same shape as
+  // `extract_atoms_backlog` — brain, not ops.
+  'synthesize_projects_health',
   'takes_count',
   'takes_weight_grid',
   'timeline_coverage',
@@ -144,6 +148,10 @@ export const OPS_CHECK_NAMES: ReadonlySet<string> = new Set([
   'autopilot_fanout_concurrency',
   'autopilot_lock_scope',
   'batch_retry_health',
+  // hendryman fork patch (2026-08-11): probes the binary_watch opt-in config +
+  // whether the configured converter (default markitdown) is on PATH. External
+  // tooling reachability, same shape as `reranker_health` / `ze_embedding_health`.
+  'binary_extract_health',
   'brainstorm_health',
   'connection',
   'db_only_collector_collision',

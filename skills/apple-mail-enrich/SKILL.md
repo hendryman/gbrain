@@ -155,12 +155,42 @@ rarely valuable.
    Brain DB indexed (autopilot's 150s sync cycle also picks up changes)
 ```
 
+## Output Format
+
+The unsent-drafts reminder (Phase 2) comes FIRST, always — before any summary line.
+
+Then report: "Mail enriched: {N} message(s) triaged — {N} people updated,
+{N} companies updated, {N} stub(s) created, {N} signature request(s) flagged."
+
+Name any sender that could not be resolved to a page, so the user can file them
+manually. Never fold the drafts reminder into this summary; it is a separate,
+leading message.
+
+## Anti-Patterns
+
+- Burying or skipping the unsent-drafts reminder — it is the single behavior the
+  user asked this skill to guarantee, and a summary that mentions drafts in passing
+  does not satisfy it
+- Offering to send, or actually sending, a draft. The reminder is the boundary;
+  drafts are sent by hand from Mail.app
+- Creating a person page for every sender — newsletters and `noreply@` addresses
+  dominate any real inbox, and each stub dilutes search
+- Enriching from the noise bucket instead of the triage bucket
+- Writing a timeline entry without its `[Source: Apple Mail (account), date]` citation
+- Treating the drafts inventory as triage material — the user wrote those; they
+  need no entity enrichment
+- Re-processing a digest already enriched, which duplicates every timeline entry
+- Skipping the closing `gbrain sync`, which leaves every edit invisible to search
+
 ## What this skill does NOT do
 
-- Does NOT push raw email digests into the brain. Per upstream
+- Does NOT push raw email digests into `~/brain`. Per upstream
   email-to-brain convention (transient, agent-driven), digests stay
-  outside ~/brain/. Only synthesized brain pages (people/, companies/)
-  land in the indexed knowledge.
+  outside the brain repo, and only synthesized pages (people/,
+  companies/) land there. Digests ARE indexed, but in their own
+  `apple-mail` source, which is `federated: false` — so they never
+  surface in ordinary brain search, only under an explicit
+  `--source apple-mail`.
 - Does NOT auto-reply to mail. Drafts and replies are the user's job.
 - Does NOT auto-send any drafts. The reminder is the boundary.
 - Does NOT process the Drafts inventory for triage. Drafts are
