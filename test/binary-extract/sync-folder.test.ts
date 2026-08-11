@@ -258,7 +258,15 @@ describe('syncFolder — recursion + pruning', () => {
     expect(existsSync(join(workdir, '_md', '_md', 'sneaky.pdf.md'))).toBe(false);
   });
 
-  it('respects pruneDir (skips node_modules, dot-dirs, ops/, *.raw)', async () => {
+  // hendryman fork patch (2026-08-11): `ops/` is NO LONGER pruned. Upstream
+  // #2404 (commit 42375bd) removed the v0.2.0-era `'ops'` entry from
+  // PRUNE_DIR_NAMES because matching the bare segment pruned EVERY user `ops/`
+  // directory at any depth — sync silently deleted `ops/*` pages and never
+  // imported `ops/*` files, while the bundled daily-task-manager skill
+  // prescribes `ops/tasks` as its canonical page. This test previously
+  // asserted the old, data-losing behavior; it now asserts that `ops/` is
+  // walked like ordinary content. Do NOT "fix" this by re-adding the prune.
+  it('respects pruneDir (skips node_modules, dot-dirs, *.raw — but NOT ops/)', async () => {
     makeBinary('node_modules/dep.pdf');
     makeBinary('.cache/x.pdf');
     makeBinary('ops/op.pdf');
@@ -268,12 +276,14 @@ describe('syncFolder — recursion + pruning', () => {
       _exec: stubExec('# Extracted ok with sufficient body length'),
       _converterAvailable: true,
     });
-    expect(r.scanned).toBe(1);
-    expect(r.extracted).toBe(1);
+    // keep.pdf + ops/op.pdf — the three genuinely pruned trees stay invisible.
+    expect(r.scanned).toBe(2);
+    expect(r.extracted).toBe(2);
     expect(existsSync(join(workdir, 'node_modules', '_md'))).toBe(false);
     expect(existsSync(join(workdir, '.cache', '_md'))).toBe(false);
-    expect(existsSync(join(workdir, 'ops', '_md'))).toBe(false);
     expect(existsSync(join(workdir, 'person.raw', '_md'))).toBe(false);
+    // ops/ is ordinary content — it gets its own companion dir.
+    expect(existsSync(join(workdir, 'ops', '_md', 'op.pdf.md'))).toBe(true);
   });
 
   it('honors output_subdir override', async () => {
